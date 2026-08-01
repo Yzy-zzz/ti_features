@@ -62,7 +62,7 @@ static inline void ring_buffer_snapshot_capture(circular_buffer_t* cb,
     snap->count = 0;
     snap->elem_size = cb ? cb->elem_size : 0;
 
-    if (!cb || cb->count == 0) {
+    if (!cb || cb->count == 0 || !cb->data) {
         return;
     }
 
@@ -148,6 +148,28 @@ static inline int sni_bridge_enabled()
     return g_feat_config.sni_bridge_flag && g_feat_config.sni_bridge_id >= 0;
 }
 
+// 根据特征开关配置构建内存池 feature_mask bitmask
+static uint32_t build_feature_mask(void)
+{
+    uint32_t mask = 0;
+    if (g_feat_config.need_fwd_bwd_pkt_lens)       mask |= FEAT_MASK_PKT_LEN_DIR;
+    if (g_feat_config.need_fwd_bwd_iats)           mask |= FEAT_MASK_IAT_FWD_BWD;
+    if (g_feat_config.need_payload_dir)             mask |= FEAT_MASK_PAYLOAD_DIR;
+    if (g_feat_config.need_window_update)           mask |= FEAT_MASK_WINDOW;
+    if (g_feat_config.enable_burst)                 mask |= FEAT_MASK_BURST;
+    if (g_feat_config.enable_iat_response)          mask |= FEAT_MASK_IAT_RESPONSE;
+    if (g_feat_config.need_pkt_len_seq)             mask |= FEAT_MASK_SEQ_PKT_LEN;
+    if (g_feat_config.need_iat_seq)                 mask |= FEAT_MASK_SEQ_IAT;
+    if (g_feat_config.need_dir_seq)                 mask |= FEAT_MASK_SEQ_DIR;
+    if (g_feat_config.need_ts_seq)                  mask |= FEAT_MASK_SEQ_TS;
+    if (g_feat_config.enable_protocol_tcp_window)   mask |= FEAT_MASK_SEQ_TCP_WINDOW;
+    if (g_feat_config.enable_protocol_udp)          mask |= FEAT_MASK_SEQ_UDP_LEN;
+    if (g_feat_config.enable_protocol_ip)           mask |= FEAT_MASK_SEQ_IP_TTL | FEAT_MASK_SEQ_IP_TOS;
+    if (g_feat_config.enable_payload_size)          mask |= FEAT_MASK_SEQ_PAYLOAD_SIZE | FEAT_MASK_SEQ_PAYLOAD_DIFF;
+    if (g_feat_config.need_l3_l4_payload_seq)       mask |= FEAT_MASK_SEQ_L3_L4_PAYLOAD;
+    return mask;
+}
+
 int flow_state_init(flow_feature_state_t* state)
 {
     if (!state) return -1;
@@ -192,24 +214,30 @@ int flow_state_init(flow_feature_state_t* state)
     ti_feature_config_t* cfg = feat_config_get();
     const unsigned int pool_num_windows = 100;
     const unsigned int pool_resp_delay_capacity = 1000;
+    uint32_t feat_mask = build_feature_mask();
 
-    state->first_n_capacity = cfg->first_n_packets;
-    if (state->first_n_capacity == 0) {
-        state->first_n_capacity = DEFAULT_FIRST_N_PACKETS;
-    } else if (state->first_n_capacity > MAX_FIRST_N_PACKETS) {
-        state->first_n_capacity = MAX_FIRST_N_PACKETS;
+    // first_n_lens 仅在需要时分配
+    if (cfg->need_first_n) {
+        state->first_n_capacity = cfg->first_n_packets;
+        if (state->first_n_capacity == 0) {
+            state->first_n_capacity = DEFAULT_FIRST_N_PACKETS;
+        } else if (state->first_n_capacity > MAX_FIRST_N_PACKETS) {
+            state->first_n_capacity = MAX_FIRST_N_PACKETS;
+        }
+        state->first_n_lens = (unsigned int*)malloc((size_t)state->first_n_capacity * sizeof(unsigned int));
+        if (!state->first_n_lens) goto cleanup;
     }
-    state->first_n_lens = (unsigned int*)malloc((size_t)state->first_n_capacity * sizeof(unsigned int));
-    if (!state->first_n_lens) goto cleanup;
 
     // 【优化 1】分级内存池：新流从最小级别开始（TINY=64 包）
     // 内存占用：~12KB/流（vs 之前 ~890KB/流）
     state->mem_pool = (flow_mem_pool_t*)malloc(sizeof(flow_mem_pool_t));
     if (!state->mem_pool) goto cleanup;
 
-    // 从 TINY 级别开始，按需扩容
+    // 初始化内存池，分配动态内存
+    // 从 TINY 级别开始，按需扩容（根据 feature_mask 条件分配）
     if (flow_mem_pool_init_ex(state->mem_pool, FLOW_LEVEL_TINY,
-                              pool_num_windows, pool_resp_delay_capacity) != 0) {
+                              pool_num_windows, pool_resp_delay_capacity,
+                              feat_mask) != 0) {
         free(state->mem_pool);
         state->mem_pool = NULL;
         goto cleanup;
@@ -219,54 +247,66 @@ int flow_state_init(flow_feature_state_t* state)
     seq_len = state->mem_pool->actual_seq_len;
     flow_state_bind_temp_buffers(state, seq_len);
 
-    // 从内存池获取各数组指针
-    state->fwd_pkt_lens = state->mem_pool->fwd_pkt_lens;
-    state->bwd_pkt_lens = state->mem_pool->bwd_pkt_lens;
-    state->fwd_pkt_len_capacity = seq_len;
-    state->bwd_pkt_len_capacity = seq_len;
-    state->fwd_pkt_len_count = 0;
-    state->bwd_pkt_len_count = 0;
+    // 从内存池获取各数组指针（仅绑定已分配的数组）
+    if (feat_mask & FEAT_MASK_PKT_LEN_DIR) {
+        state->fwd_pkt_lens = state->mem_pool->fwd_pkt_lens;
+        state->bwd_pkt_lens = state->mem_pool->bwd_pkt_lens;
+        state->fwd_pkt_len_capacity = seq_len;
+        state->bwd_pkt_len_capacity = seq_len;
+        state->fwd_pkt_len_count = 0;
+        state->bwd_pkt_len_count = 0;
+    }
 
     // 方向过滤的 IAT 数组
-    state->fwd_iats = state->mem_pool->fwd_iats;
-    state->bwd_iats = state->mem_pool->bwd_iats;
-    state->fwd_iat_capacity = seq_len;
-    state->bwd_iat_capacity = seq_len;
-    state->fwd_iat_count = 0;
-    state->bwd_iat_count = 0;
+    if (feat_mask & FEAT_MASK_IAT_FWD_BWD) {
+        state->fwd_iats = state->mem_pool->fwd_iats;
+        state->bwd_iats = state->mem_pool->bwd_iats;
+        state->fwd_iat_capacity = seq_len;
+        state->bwd_iat_capacity = seq_len;
+        state->fwd_iat_count = 0;
+        state->bwd_iat_count = 0;
+    }
 
     // 方向 payload 数组
-    state->fwd_payload_sizes = state->mem_pool->fwd_payload_sizes;
-    state->bwd_payload_sizes = state->mem_pool->bwd_payload_sizes;
-    state->fwd_payload_capacity = seq_len;
-    state->bwd_payload_capacity = seq_len;
-    state->fwd_payload_count = 0;
-    state->bwd_payload_count = 0;
+    if (feat_mask & FEAT_MASK_PAYLOAD_DIR) {
+        state->fwd_payload_sizes = state->mem_pool->fwd_payload_sizes;
+        state->bwd_payload_sizes = state->mem_pool->bwd_payload_sizes;
+        state->fwd_payload_capacity = seq_len;
+        state->bwd_payload_capacity = seq_len;
+        state->fwd_payload_count = 0;
+        state->bwd_payload_count = 0;
+    }
 
     // 窗口数组（使用偏移量访问）
-    state->window_pkt_counts = state->mem_pool->window_pkt_counts;
-    state->window_byte_counts = state->mem_pool->window_byte_counts;
-    state->window_bitrate = state->mem_pool->window_bitrate;
-    state->num_windows = pool_num_windows;
-    state->window_pkt_counts_offset = 0;
-    state->window_byte_counts_offset = pool_num_windows * sizeof(unsigned int);
-    state->window_bitrate_offset = 2 * pool_num_windows * sizeof(unsigned int);
+    if (feat_mask & FEAT_MASK_WINDOW) {
+        state->window_pkt_counts = state->mem_pool->window_pkt_counts;
+        state->window_byte_counts = state->mem_pool->window_byte_counts;
+        state->window_bitrate = state->mem_pool->window_bitrate;
+        state->num_windows = pool_num_windows;
+        state->window_pkt_counts_offset = 0;
+        state->window_byte_counts_offset = pool_num_windows * sizeof(unsigned int);
+        state->window_bitrate_offset = 2 * pool_num_windows * sizeof(unsigned int);
+    }
 
     // Burst 数组
-    state->burst_sizes = state->mem_pool->burst_sizes;
-    state->burst_durations = state->mem_pool->burst_durations;
-    state->burst_intervals = state->mem_pool->burst_intervals;
-    state->burst_packet_counts = state->mem_pool->burst_packet_counts;
-    state->burst_sizes_offset = 0;
-    state->burst_durations_offset = seq_len * sizeof(unsigned int);
-    state->burst_intervals_offset = seq_len * sizeof(unsigned long long);
-    state->burst_packet_counts_offset = seq_len * sizeof(unsigned long long) * 2;
+    if (feat_mask & FEAT_MASK_BURST) {
+        state->burst_sizes = state->mem_pool->burst_sizes;
+        state->burst_durations = state->mem_pool->burst_durations;
+        state->burst_intervals = state->mem_pool->burst_intervals;
+        state->burst_packet_counts = state->mem_pool->burst_packet_counts;
+        state->burst_sizes_offset = 0;
+        state->burst_durations_offset = seq_len * sizeof(unsigned int);
+        state->burst_intervals_offset = seq_len * sizeof(unsigned long long);
+        state->burst_packet_counts_offset = seq_len * sizeof(unsigned long long) * 2;
+    }
 
     // 响应延迟数组
-    state->resp_delays = state->mem_pool->resp_delays;
-    state->resp_delays_offset = 0;
-    state->resp_delay_capacity = pool_resp_delay_capacity;
-    state->resp_delay_count = 0;
+    if (feat_mask & FEAT_MASK_IAT_RESPONSE) {
+        state->resp_delays = state->mem_pool->resp_delays;
+        state->resp_delays_offset = 0;
+        state->resp_delay_capacity = pool_resp_delay_capacity;
+        state->resp_delay_count = 0;
+    }
 
     // 初始化方向统计
     running_stats_init(&state->fwd_pkt_len.fwd);
@@ -296,20 +336,32 @@ int flow_state_init(flow_feature_state_t* state)
             ring_offset += (capacity_value) * elem_size; \
         } while(0)
 
-    // 初始化 14 个序列 buffer（数据区在内存池中，非单独分配）
-    INIT_RING_BUFFER(state->pkt_len_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->iat_seq, seq_len, sizeof(unsigned long long));
-    INIT_RING_BUFFER(state->dir_seq, seq_len, sizeof(signed char));
-    INIT_RING_BUFFER(state->ts_seq, seq_len, sizeof(unsigned long long));
-    INIT_RING_BUFFER(state->tcp_window_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->udp_len_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->ip_ttl_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->ip_tos_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->payload_size_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->payload_size_diff_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->l3_len_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->l4_len_seq, seq_len, sizeof(unsigned int));
-    INIT_RING_BUFFER(state->payload_len_seq, seq_len, sizeof(unsigned int));
+    // 初始化序列 buffer（数据区在内存池中，非单独分配）— 按 feature_mask 条件初始化
+    if (feat_mask & FEAT_MASK_SEQ_PKT_LEN)
+        INIT_RING_BUFFER(state->pkt_len_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_IAT)
+        INIT_RING_BUFFER(state->iat_seq, seq_len, sizeof(unsigned long long));
+    if (feat_mask & FEAT_MASK_SEQ_DIR)
+        INIT_RING_BUFFER(state->dir_seq, seq_len, sizeof(signed char));
+    if (feat_mask & FEAT_MASK_SEQ_TS)
+        INIT_RING_BUFFER(state->ts_seq, seq_len, sizeof(unsigned long long));
+    if (feat_mask & FEAT_MASK_SEQ_TCP_WINDOW)
+        INIT_RING_BUFFER(state->tcp_window_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_UDP_LEN)
+        INIT_RING_BUFFER(state->udp_len_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_IP_TTL)
+        INIT_RING_BUFFER(state->ip_ttl_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_IP_TOS)
+        INIT_RING_BUFFER(state->ip_tos_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_SIZE)
+        INIT_RING_BUFFER(state->payload_size_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_DIFF)
+        INIT_RING_BUFFER(state->payload_size_diff_seq, seq_len, sizeof(unsigned int));
+    if (feat_mask & FEAT_MASK_SEQ_L3_L4_PAYLOAD) {
+        INIT_RING_BUFFER(state->l3_len_seq, seq_len, sizeof(unsigned int));
+        INIT_RING_BUFFER(state->l4_len_seq, seq_len, sizeof(unsigned int));
+        INIT_RING_BUFFER(state->payload_len_seq, seq_len, sizeof(unsigned int));
+    }
 
     #undef INIT_RING_BUFFER
 
@@ -470,8 +522,8 @@ UCHAR traffic_process(struct streaminfo *a_stream, void **pme, int thread_seq,
 
                 state->flow_start_us = ts_us;
                 *pme = state;
-                MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_DEBUG, TI_FEATURES,
-                    "%s New flow created (TCP/UDP)", printaddr(&a_stream->addr, thread_seq));
+                MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_INFO, TI_FEATURES,
+                    "%s New flow created, level=0", printaddr(&a_stream->addr, thread_seq));
             }
 
             state->last_pkt_us = ts_us;
@@ -497,6 +549,9 @@ UCHAR traffic_process(struct streaminfo *a_stream, void **pme, int thread_seq,
 
             // 【优化 2】检查是否需要升级流级别（按需扩容）
             if (state->mem_pool && flow_mem_pool_check_upgrade(state->mem_pool)) {
+                uint32_t feat_mask = state->mem_pool->feature_mask;
+
+                // 仅对已启用的 ring buffer 做快照
                 ring_buffer_snapshot_t pkt_len_snap = {0};
                 ring_buffer_snapshot_t iat_snap = {0};
                 ring_buffer_snapshot_t dir_snap = {0};
@@ -511,82 +566,119 @@ UCHAR traffic_process(struct streaminfo *a_stream, void **pme, int thread_seq,
                 ring_buffer_snapshot_t l4_len_snap = {0};
                 ring_buffer_snapshot_t payload_len_snap = {0};
 
-                ring_buffer_snapshot_capture(&state->pkt_len_seq, &pkt_len_snap);
-                ring_buffer_snapshot_capture(&state->iat_seq, &iat_snap);
-                ring_buffer_snapshot_capture(&state->dir_seq, &dir_snap);
-                ring_buffer_snapshot_capture(&state->ts_seq, &ts_snap);
-                ring_buffer_snapshot_capture(&state->tcp_window_seq, &tcp_window_snap);
-                ring_buffer_snapshot_capture(&state->udp_len_seq, &udp_len_snap);
-                ring_buffer_snapshot_capture(&state->ip_ttl_seq, &ip_ttl_snap);
-                ring_buffer_snapshot_capture(&state->ip_tos_seq, &ip_tos_snap);
-                ring_buffer_snapshot_capture(&state->payload_size_seq, &payload_size_snap);
-                ring_buffer_snapshot_capture(&state->payload_size_diff_seq, &payload_size_diff_snap);
-                ring_buffer_snapshot_capture(&state->l3_len_seq, &l3_len_snap);
-                ring_buffer_snapshot_capture(&state->l4_len_seq, &l4_len_snap);
-                ring_buffer_snapshot_capture(&state->payload_len_seq, &payload_len_snap);
+                if (feat_mask & FEAT_MASK_SEQ_PKT_LEN)
+                    ring_buffer_snapshot_capture(&state->pkt_len_seq, &pkt_len_snap);
+                if (feat_mask & FEAT_MASK_SEQ_IAT)
+                    ring_buffer_snapshot_capture(&state->iat_seq, &iat_snap);
+                if (feat_mask & FEAT_MASK_SEQ_DIR)
+                    ring_buffer_snapshot_capture(&state->dir_seq, &dir_snap);
+                if (feat_mask & FEAT_MASK_SEQ_TS)
+                    ring_buffer_snapshot_capture(&state->ts_seq, &ts_snap);
+                if (feat_mask & FEAT_MASK_SEQ_TCP_WINDOW)
+                    ring_buffer_snapshot_capture(&state->tcp_window_seq, &tcp_window_snap);
+                if (feat_mask & FEAT_MASK_SEQ_UDP_LEN)
+                    ring_buffer_snapshot_capture(&state->udp_len_seq, &udp_len_snap);
+                if (feat_mask & FEAT_MASK_SEQ_IP_TTL)
+                    ring_buffer_snapshot_capture(&state->ip_ttl_seq, &ip_ttl_snap);
+                if (feat_mask & FEAT_MASK_SEQ_IP_TOS)
+                    ring_buffer_snapshot_capture(&state->ip_tos_seq, &ip_tos_snap);
+                if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_SIZE)
+                    ring_buffer_snapshot_capture(&state->payload_size_seq, &payload_size_snap);
+                if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_DIFF)
+                    ring_buffer_snapshot_capture(&state->payload_size_diff_seq, &payload_size_diff_snap);
+                if (feat_mask & FEAT_MASK_SEQ_L3_L4_PAYLOAD) {
+                    ring_buffer_snapshot_capture(&state->l3_len_seq, &l3_len_snap);
+                    ring_buffer_snapshot_capture(&state->l4_len_seq, &l4_len_snap);
+                    ring_buffer_snapshot_capture(&state->payload_len_seq, &payload_len_snap);
+                }
 
                 // 需要升级到更大的级别
                 flow_level_t new_level = (flow_level_t)((int)state->mem_pool->level + 1);
                 if (new_level <= FLOW_LEVEL_LARGE) {
                     if (flow_mem_pool_upgrade(state->mem_pool, new_level) == 0) {
-                        // 扩容成功，更新相关指针
-                        state->fwd_pkt_lens = state->mem_pool->fwd_pkt_lens;
-                        state->bwd_pkt_lens = state->mem_pool->bwd_pkt_lens;
-                        state->fwd_iats = state->mem_pool->fwd_iats;
-                        state->bwd_iats = state->mem_pool->bwd_iats;
-                        state->fwd_payload_sizes = state->mem_pool->fwd_payload_sizes;
-                        state->bwd_payload_sizes = state->mem_pool->bwd_payload_sizes;
-                        state->window_pkt_counts = state->mem_pool->window_pkt_counts;
-                        state->window_byte_counts = state->mem_pool->window_byte_counts;
-                        state->window_bitrate = state->mem_pool->window_bitrate;
-                        state->burst_sizes = state->mem_pool->burst_sizes;
-                        state->burst_durations = state->mem_pool->burst_durations;
-                        state->burst_intervals = state->mem_pool->burst_intervals;
-                        state->burst_packet_counts = state->mem_pool->burst_packet_counts;
-                        state->resp_delays = state->mem_pool->resp_delays;
-                        state->fwd_pkt_len_capacity = state->mem_pool->actual_seq_len;
-                        state->bwd_pkt_len_capacity = state->mem_pool->actual_seq_len;
-                        state->fwd_iat_capacity = state->mem_pool->actual_seq_len;
-                        state->bwd_iat_capacity = state->mem_pool->actual_seq_len;
-                        state->fwd_payload_capacity = state->mem_pool->actual_seq_len;
-                        state->bwd_payload_capacity = state->mem_pool->actual_seq_len;
+                        unsigned int new_seq_len = state->mem_pool->actual_seq_len;
+
+                        // 扩容成功，更新相关指针（仅绑定已分配的数组）
+                        if (feat_mask & FEAT_MASK_PKT_LEN_DIR) {
+                            state->fwd_pkt_lens = state->mem_pool->fwd_pkt_lens;
+                            state->bwd_pkt_lens = state->mem_pool->bwd_pkt_lens;
+                            state->fwd_pkt_len_capacity = new_seq_len;
+                            state->bwd_pkt_len_capacity = new_seq_len;
+                        }
+                        if (feat_mask & FEAT_MASK_IAT_FWD_BWD) {
+                            state->fwd_iats = state->mem_pool->fwd_iats;
+                            state->bwd_iats = state->mem_pool->bwd_iats;
+                            state->fwd_iat_capacity = new_seq_len;
+                            state->bwd_iat_capacity = new_seq_len;
+                        }
+                        if (feat_mask & FEAT_MASK_PAYLOAD_DIR) {
+                            state->fwd_payload_sizes = state->mem_pool->fwd_payload_sizes;
+                            state->bwd_payload_sizes = state->mem_pool->bwd_payload_sizes;
+                            state->fwd_payload_capacity = new_seq_len;
+                            state->bwd_payload_capacity = new_seq_len;
+                        }
+                        if (feat_mask & FEAT_MASK_WINDOW) {
+                            state->window_pkt_counts = state->mem_pool->window_pkt_counts;
+                            state->window_byte_counts = state->mem_pool->window_byte_counts;
+                            state->window_bitrate = state->mem_pool->window_bitrate;
+                        }
+                        if (feat_mask & FEAT_MASK_BURST) {
+                            state->burst_sizes = state->mem_pool->burst_sizes;
+                            state->burst_durations = state->mem_pool->burst_durations;
+                            state->burst_intervals = state->mem_pool->burst_intervals;
+                            state->burst_packet_counts = state->mem_pool->burst_packet_counts;
+                        }
+                        if (feat_mask & FEAT_MASK_IAT_RESPONSE) {
+                            state->resp_delays = state->mem_pool->resp_delays;
+                        }
 
                         // 重新设置临时 buffer（按临时区真实容量绑定）
-                        unsigned int seq_len = state->mem_pool->actual_seq_len;
-                        flow_state_bind_temp_buffers(state, seq_len);
+                        flow_state_bind_temp_buffers(state, new_seq_len);
 
-                        // 扩容后重绑定 ring buffer，并恢复历史序列
+                        // 扩容后重绑定 ring buffer，并恢复历史序列（仅已启用的）
                         size_t ring_offset = 0;
-                        ring_buffer_rebind_from_snapshot(&state->pkt_len_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &pkt_len_snap);
-                        ring_buffer_rebind_from_snapshot(&state->iat_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned long long), &iat_snap);
-                        ring_buffer_rebind_from_snapshot(&state->dir_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(signed char), &dir_snap);
-                        ring_buffer_rebind_from_snapshot(&state->ts_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned long long), &ts_snap);
-                        ring_buffer_rebind_from_snapshot(&state->tcp_window_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &tcp_window_snap);
-                        ring_buffer_rebind_from_snapshot(&state->udp_len_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &udp_len_snap);
-                        ring_buffer_rebind_from_snapshot(&state->ip_ttl_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &ip_ttl_snap);
-                        ring_buffer_rebind_from_snapshot(&state->ip_tos_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &ip_tos_snap);
-                        ring_buffer_rebind_from_snapshot(&state->payload_size_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &payload_size_snap);
-                        ring_buffer_rebind_from_snapshot(&state->payload_size_diff_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &payload_size_diff_snap);
-                        ring_buffer_rebind_from_snapshot(&state->l3_len_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &l3_len_snap);
-                        ring_buffer_rebind_from_snapshot(&state->l4_len_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &l4_len_snap);
-                        ring_buffer_rebind_from_snapshot(&state->payload_len_seq, state->mem_pool, &ring_offset,
-                            seq_len, sizeof(unsigned int), &payload_len_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_PKT_LEN)
+                            ring_buffer_rebind_from_snapshot(&state->pkt_len_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &pkt_len_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_IAT)
+                            ring_buffer_rebind_from_snapshot(&state->iat_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned long long), &iat_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_DIR)
+                            ring_buffer_rebind_from_snapshot(&state->dir_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(signed char), &dir_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_TS)
+                            ring_buffer_rebind_from_snapshot(&state->ts_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned long long), &ts_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_TCP_WINDOW)
+                            ring_buffer_rebind_from_snapshot(&state->tcp_window_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &tcp_window_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_UDP_LEN)
+                            ring_buffer_rebind_from_snapshot(&state->udp_len_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &udp_len_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_IP_TTL)
+                            ring_buffer_rebind_from_snapshot(&state->ip_ttl_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &ip_ttl_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_IP_TOS)
+                            ring_buffer_rebind_from_snapshot(&state->ip_tos_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &ip_tos_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_SIZE)
+                            ring_buffer_rebind_from_snapshot(&state->payload_size_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &payload_size_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_PAYLOAD_DIFF)
+                            ring_buffer_rebind_from_snapshot(&state->payload_size_diff_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &payload_size_diff_snap);
+                        if (feat_mask & FEAT_MASK_SEQ_L3_L4_PAYLOAD) {
+                            ring_buffer_rebind_from_snapshot(&state->l3_len_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &l3_len_snap);
+                            ring_buffer_rebind_from_snapshot(&state->l4_len_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &l4_len_snap);
+                            ring_buffer_rebind_from_snapshot(&state->payload_len_seq, state->mem_pool, &ring_offset,
+                                new_seq_len, sizeof(unsigned int), &payload_len_snap);
+                        }
 
-                        MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_DEBUG, TI_FEATURES,
+                        MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_INFO, TI_FEATURES,
                             "%s Flow upgraded to level %d, seq_len=%u",
-                            printaddr(&a_stream->addr, thread_seq), new_level, seq_len);
+                            printaddr(&a_stream->addr, thread_seq), new_level, new_seq_len);
                     }
                 }
 
@@ -698,10 +790,6 @@ UCHAR traffic_process(struct streaminfo *a_stream, void **pme, int thread_seq,
         case OP_STATE_CLOSE: {
             if (!state) break;
 
-            MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_DEBUG, TI_FEATURES,
-                "%s Flow closing, total_packets=%u, duration_us=%llu",
-                printaddr(&a_stream->addr, thread_seq), state->total_packets,
-                state->last_pkt_us - state->flow_start_us);
 
             // 计算所有特征并输出
             cJSON* output = flow_state_compute_features(state, a_stream, thread_seq, a_stream_type);
@@ -748,10 +836,27 @@ UCHAR traffic_process(struct streaminfo *a_stream, void **pme, int thread_seq,
                 cJSON_Delete(output);
             }
 
+
+
+            // 释放流状态
+            //记录level、总包数、持续时间等信息
+            int level = state->mem_pool ? (int)state->mem_pool->level : -1;
+            unsigned int total_packets = state->total_packets;
+            unsigned long long duration_us = state->last_pkt_us - state->flow_start_us;
+
             // 释放流状态
             flow_state_destroy(state);
             dictator_free(thread_seq, state);
             *pme = NULL;
+
+            
+            MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_INFO, TI_FEATURES,
+                "%s Flow destroyed, level=%d, total_packets=%u, duration_us=%llu",
+                printaddr(&a_stream->addr, thread_seq),
+                level,
+                total_packets,
+                duration_us);
+
 
             return APP_STATE_DROPME;
         }
@@ -921,7 +1026,8 @@ UCHAR TI_FEATURES_TCP_ENTRY(struct streaminfo *a_stream, void **pme, int thread_
 
 UCHAR TI_FEATURES_UDP_ENTRY(struct streaminfo *a_stream, void **pme, int thread_seq, void *a_packet)
 {
-    return traffic_process(a_stream, pme, thread_seq, a_packet, UDP);
+    return APP_STATE_DROPME;
+    // return traffic_process(a_stream, pme, thread_seq, a_packet, UDP);
 }
 
 UCHAR TI_FEATURES_SSL_ENTRY(stSessionInfo *session_info, void **pme, int thread_seq,

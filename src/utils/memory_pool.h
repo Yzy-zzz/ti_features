@@ -33,6 +33,25 @@
 #define FLOW_MEM_REGION_TEMP        1   // 临时计算 buffer 区域
 #define FLOW_MEM_REGION_COUNT       2
 
+// 特征开关 bitmask — 控制内存池中各数组/环形 buffer 是否分配
+#define FEAT_MASK_IAT_FWD_BWD       (1U << 0)   // fwd_iats, bwd_iats
+#define FEAT_MASK_PAYLOAD_DIR       (1U << 1)   // fwd_payload_sizes, bwd_payload_sizes
+#define FEAT_MASK_PKT_LEN_DIR       (1U << 2)   // fwd_pkt_lens, bwd_pkt_lens
+#define FEAT_MASK_WINDOW            (1U << 3)   // window_pkt_counts, window_byte_counts, window_bitrate
+#define FEAT_MASK_BURST             (1U << 4)   // burst_sizes, burst_durations, burst_intervals, burst_packet_counts
+#define FEAT_MASK_IAT_RESPONSE      (1U << 5)   // resp_delays
+#define FEAT_MASK_SEQ_PKT_LEN       (1U << 6)   // pkt_len_seq ring buffer
+#define FEAT_MASK_SEQ_IAT           (1U << 7)   // iat_seq ring buffer
+#define FEAT_MASK_SEQ_DIR           (1U << 8)   // dir_seq ring buffer
+#define FEAT_MASK_SEQ_TS            (1U << 9)   // ts_seq ring buffer
+#define FEAT_MASK_SEQ_TCP_WINDOW    (1U << 10)  // tcp_window_seq ring buffer
+#define FEAT_MASK_SEQ_UDP_LEN       (1U << 11)  // udp_len_seq ring buffer
+#define FEAT_MASK_SEQ_IP_TTL        (1U << 12)  // ip_ttl_seq ring buffer
+#define FEAT_MASK_SEQ_IP_TOS        (1U << 13)  // ip_tos_seq ring buffer
+#define FEAT_MASK_SEQ_PAYLOAD_SIZE  (1U << 14)  // payload_size_seq ring buffer
+#define FEAT_MASK_SEQ_PAYLOAD_DIFF  (1U << 15)  // payload_size_diff_seq ring buffer
+#define FEAT_MASK_SEQ_L3_L4_PAYLOAD (1U << 16)  // l3_len_seq, l4_len_seq, payload_len_seq ring buffers
+
 // 流大小级别
 typedef enum
 {
@@ -85,6 +104,9 @@ typedef struct
     // 扩容标志
     int needs_upgrade;                // 是否需要升级到更大级别
 
+    // 特征开关 bitmask — 决定哪些数组/环形 buffer 被分配
+    uint32_t feature_mask;
+
     // 运行时配置（升级时复用）
     unsigned int num_windows;
     unsigned int resp_delay_capacity;
@@ -121,42 +143,72 @@ static inline unsigned int flow_mem_level_to_seq_len(flow_level_t level)
     }
 }
 
-// 计算所需内存池大小
+// 计算所需内存池大小（根据 feature_mask 条件分配）
 static inline size_t flow_mem_pool_calc_size_ex(flow_level_t level,
                                                  unsigned int num_windows,
-                                                 unsigned int resp_delay_capacity)
+                                                 unsigned int resp_delay_capacity,
+                                                 uint32_t feature_mask)
 {
     unsigned int seq_len = flow_mem_level_to_seq_len(level);
     size_t size = 0;
 
-    // 方向数组（按级别分配）
-    size += seq_len * sizeof(unsigned int);         // fwd_pkt_lens
-    size += seq_len * sizeof(unsigned int);         // bwd_pkt_lens
-    size += seq_len * sizeof(unsigned long long);   // fwd_iats
-    size += seq_len * sizeof(unsigned long long);   // bwd_iats
-    size += seq_len * sizeof(unsigned int);         // fwd_payload_sizes
-    size += seq_len * sizeof(unsigned int);         // bwd_payload_sizes
+    // 方向数组（按级别分配）— 条件分配
+    if (feature_mask & FEAT_MASK_PKT_LEN_DIR) {
+        size += seq_len * sizeof(unsigned int);         // fwd_pkt_lens
+        size += seq_len * sizeof(unsigned int);         // bwd_pkt_lens
+    }
+    if (feature_mask & FEAT_MASK_IAT_FWD_BWD) {
+        size += seq_len * sizeof(unsigned long long);   // fwd_iats
+        size += seq_len * sizeof(unsigned long long);   // bwd_iats
+    }
+    if (feature_mask & FEAT_MASK_PAYLOAD_DIR) {
+        size += seq_len * sizeof(unsigned int);         // fwd_payload_sizes
+        size += seq_len * sizeof(unsigned int);         // bwd_payload_sizes
+    }
 
-    // 窗口数组
-    size += num_windows * sizeof(unsigned int);     // window_pkt_counts
-    size += num_windows * sizeof(unsigned int);     // window_byte_counts
-    size += num_windows * sizeof(unsigned int);     // window_bitrate
+    // 窗口数组 — 条件分配
+    if (feature_mask & FEAT_MASK_WINDOW) {
+        size += num_windows * sizeof(unsigned int);     // window_pkt_counts
+        size += num_windows * sizeof(unsigned int);     // window_byte_counts
+        size += num_windows * sizeof(unsigned int);     // window_bitrate
+    }
 
-    // Burst 数组（按级别分配）
-    size += seq_len * sizeof(unsigned int);         // burst_sizes
-    size += seq_len * sizeof(unsigned long long);   // burst_durations
-    size += seq_len * sizeof(unsigned long long);   // burst_intervals
-    size += seq_len * sizeof(unsigned int);         // burst_packet_counts
+    // Burst 数组（按级别分配）— 条件分配
+    if (feature_mask & FEAT_MASK_BURST) {
+        size += seq_len * sizeof(unsigned int);         // burst_sizes
+        size += seq_len * sizeof(unsigned long long);   // burst_durations
+        size += seq_len * sizeof(unsigned long long);   // burst_intervals
+        size += seq_len * sizeof(unsigned int);         // burst_packet_counts
+    }
 
-    // 响应延迟数组
-    size += resp_delay_capacity * sizeof(double);
+    // 响应延迟数组 — 条件分配
+    if (feature_mask & FEAT_MASK_IAT_RESPONSE) {
+        size += resp_delay_capacity * sizeof(double);
+    }
 
-    // 环形 buffer 数据区（14 个序列，按级别和类型计算）
-    // 优化：根据实际需要的元素类型大小分配
-    size += 5 * seq_len * sizeof(unsigned int);     // pkt_len, udp_len, ip_ttl, ip_tos, payload_size
-    size += 4 * seq_len * sizeof(unsigned long long); // iat, ts, payload_size_diff
-    size += 1 * seq_len * sizeof(signed char);      // dir_seq
-    size += 4 * seq_len * sizeof(unsigned int);     // l3_len, l4_len, payload_len, tcp_window
+    // 环形 buffer 数据区 — 条件分配
+    if (feature_mask & FEAT_MASK_SEQ_PKT_LEN)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_IAT)
+        size += seq_len * sizeof(unsigned long long);
+    if (feature_mask & FEAT_MASK_SEQ_DIR)
+        size += seq_len * sizeof(signed char);
+    if (feature_mask & FEAT_MASK_SEQ_TS)
+        size += seq_len * sizeof(unsigned long long);
+    if (feature_mask & FEAT_MASK_SEQ_TCP_WINDOW)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_UDP_LEN)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_IP_TTL)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_IP_TOS)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_PAYLOAD_SIZE)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_PAYLOAD_DIFF)
+        size += seq_len * sizeof(unsigned int);
+    if (feature_mask & FEAT_MASK_SEQ_L3_L4_PAYLOAD)
+        size += 3 * seq_len * sizeof(unsigned int);    // l3_len, l4_len, payload_len
 
     // 临时 buffer（固定 8KB）
     size += 8192;
@@ -175,14 +227,15 @@ static inline size_t flow_mem_pool_calc_size(const flow_mem_config_t* cfg)
     else if (cfg->max_seq_len <= FLOW_MEDIUM_SEQ_LEN) level = FLOW_LEVEL_MEDIUM;
     else level = FLOW_LEVEL_LARGE;
 
-    return flow_mem_pool_calc_size_ex(level, cfg->num_windows, cfg->resp_delay_capacity);
+    return flow_mem_pool_calc_size_ex(level, cfg->num_windows, cfg->resp_delay_capacity, UINT32_MAX);
 }
 
-// 初始化内存池（分级分配版本）
+// 初始化内存池（分级分配版本，根据 feature_mask 条件分配）
 static inline int flow_mem_pool_init_ex(flow_mem_pool_t* pool,
                                          flow_level_t level,
                                          unsigned int num_windows,
-                                         unsigned int resp_delay_capacity)
+                                         unsigned int resp_delay_capacity,
+                                         uint32_t feature_mask)
 {
     if (!pool) return -1;
 
@@ -196,9 +249,10 @@ static inline int flow_mem_pool_init_ex(flow_mem_pool_t* pool,
     pool->needs_upgrade = 0;
     pool->num_windows = num_windows;
     pool->resp_delay_capacity = resp_delay_capacity;
+    pool->feature_mask = feature_mask;
 
-    // 计算该级别所需的内存大小
-    size_t total_size = flow_mem_pool_calc_size_ex(level, num_windows, resp_delay_capacity);
+    // 计算该级别所需的内存大小（根据 feature_mask 条件计算）
+    size_t total_size = flow_mem_pool_calc_size_ex(level, num_windows, resp_delay_capacity, feature_mask);
 
     pool->dynamic_mem = (unsigned char*)malloc(total_size);
     if (!pool->dynamic_mem) return -1;
@@ -219,27 +273,39 @@ static inline int flow_mem_pool_init_ex(flow_mem_pool_t* pool,
             pool->dynamic_mem_offset += (count) * sizeof(type); \
         } while(0)
 
-    // 方向数组（按级别分配）
-    ALLOC_ARRAY(unsigned int, fwd_pkt_lens, seq_len);
-    ALLOC_ARRAY(unsigned int, bwd_pkt_lens, seq_len);
-    ALLOC_ARRAY(unsigned long long, fwd_iats, seq_len);
-    ALLOC_ARRAY(unsigned long long, bwd_iats, seq_len);
-    ALLOC_ARRAY(unsigned int, fwd_payload_sizes, seq_len);
-    ALLOC_ARRAY(unsigned int, bwd_payload_sizes, seq_len);
+    // 方向数组（按级别分配）— 条件分配
+    if (feature_mask & FEAT_MASK_PKT_LEN_DIR) {
+        ALLOC_ARRAY(unsigned int, fwd_pkt_lens, seq_len);
+        ALLOC_ARRAY(unsigned int, bwd_pkt_lens, seq_len);
+    }
+    if (feature_mask & FEAT_MASK_IAT_FWD_BWD) {
+        ALLOC_ARRAY(unsigned long long, fwd_iats, seq_len);
+        ALLOC_ARRAY(unsigned long long, bwd_iats, seq_len);
+    }
+    if (feature_mask & FEAT_MASK_PAYLOAD_DIR) {
+        ALLOC_ARRAY(unsigned int, fwd_payload_sizes, seq_len);
+        ALLOC_ARRAY(unsigned int, bwd_payload_sizes, seq_len);
+    }
 
-    // 窗口数组
-    ALLOC_ARRAY(unsigned int, window_pkt_counts, num_windows);
-    ALLOC_ARRAY(unsigned int, window_byte_counts, num_windows);
-    ALLOC_ARRAY(unsigned int, window_bitrate, num_windows);
+    // 窗口数组 — 条件分配
+    if (feature_mask & FEAT_MASK_WINDOW) {
+        ALLOC_ARRAY(unsigned int, window_pkt_counts, num_windows);
+        ALLOC_ARRAY(unsigned int, window_byte_counts, num_windows);
+        ALLOC_ARRAY(unsigned int, window_bitrate, num_windows);
+    }
 
-    // Burst 数组（按级别分配）
-    ALLOC_ARRAY(unsigned int, burst_sizes, seq_len);
-    ALLOC_ARRAY(unsigned long long, burst_durations, seq_len);
-    ALLOC_ARRAY(unsigned long long, burst_intervals, seq_len);
-    ALLOC_ARRAY(unsigned int, burst_packet_counts, seq_len);
+    // Burst 数组（按级别分配）— 条件分配
+    if (feature_mask & FEAT_MASK_BURST) {
+        ALLOC_ARRAY(unsigned int, burst_sizes, seq_len);
+        ALLOC_ARRAY(unsigned long long, burst_durations, seq_len);
+        ALLOC_ARRAY(unsigned long long, burst_intervals, seq_len);
+        ALLOC_ARRAY(unsigned int, burst_packet_counts, seq_len);
+    }
 
-    // 响应延迟数组
-    ALLOC_ARRAY(double, resp_delays, resp_delay_capacity);
+    // 响应延迟数组 — 条件分配
+    if (feature_mask & FEAT_MASK_IAT_RESPONSE) {
+        ALLOC_ARRAY(double, resp_delays, resp_delay_capacity);
+    }
 
     #undef ALLOC_ARRAY
 
@@ -262,7 +328,7 @@ static inline int flow_mem_pool_init(flow_mem_pool_t* pool, const flow_mem_confi
     else if (cfg->max_seq_len <= FLOW_MEDIUM_SEQ_LEN) level = FLOW_LEVEL_MEDIUM;
     else level = FLOW_LEVEL_LARGE;
 
-    return flow_mem_pool_init_ex(pool, level, cfg->num_windows, cfg->resp_delay_capacity);
+    return flow_mem_pool_init_ex(pool, level, cfg->num_windows, cfg->resp_delay_capacity, UINT32_MAX);
 }
 
 // 检查是否需要升级流级别
@@ -364,9 +430,10 @@ static inline int flow_mem_pool_upgrade(flow_mem_pool_t* pool, flow_level_t new_
     unsigned int new_seq_len = flow_mem_level_to_seq_len(new_level);
     unsigned int copy_seq_len = (old_seq_len < new_seq_len) ? old_seq_len : new_seq_len;
 
-    // 计算新大小
+    // 计算新大小（继承 feature_mask）
     size_t new_size = flow_mem_pool_calc_size_ex(new_level, pool->num_windows,
-                                                 pool->resp_delay_capacity);
+                                                 pool->resp_delay_capacity,
+                                                 pool->feature_mask);
     unsigned char* new_mem = (unsigned char*)malloc(new_size);
     if (!new_mem) return -1;
 
@@ -414,23 +481,36 @@ static inline int flow_mem_pool_upgrade(flow_mem_pool_t* pool, flow_level_t new_
             offset += (count_value) * sizeof(type); \
         } while(0)
 
-    UPGRADE_SEQ_ARRAY(unsigned int, fwd_pkt_lens);
-    UPGRADE_SEQ_ARRAY(unsigned int, bwd_pkt_lens);
-    UPGRADE_SEQ_ARRAY(unsigned long long, fwd_iats);
-    UPGRADE_SEQ_ARRAY(unsigned long long, bwd_iats);
-    UPGRADE_SEQ_ARRAY(unsigned int, fwd_payload_sizes);
-    UPGRADE_SEQ_ARRAY(unsigned int, bwd_payload_sizes);
+    // 条件分配：按 feature_mask 决定哪些数组参与升级
+    if (pool->feature_mask & FEAT_MASK_PKT_LEN_DIR) {
+        UPGRADE_SEQ_ARRAY(unsigned int, fwd_pkt_lens);
+        UPGRADE_SEQ_ARRAY(unsigned int, bwd_pkt_lens);
+    }
+    if (pool->feature_mask & FEAT_MASK_IAT_FWD_BWD) {
+        UPGRADE_SEQ_ARRAY(unsigned long long, fwd_iats);
+        UPGRADE_SEQ_ARRAY(unsigned long long, bwd_iats);
+    }
+    if (pool->feature_mask & FEAT_MASK_PAYLOAD_DIR) {
+        UPGRADE_SEQ_ARRAY(unsigned int, fwd_payload_sizes);
+        UPGRADE_SEQ_ARRAY(unsigned int, bwd_payload_sizes);
+    }
 
-    UPGRADE_FIXED_ARRAY(unsigned int, window_pkt_counts, pool->num_windows);
-    UPGRADE_FIXED_ARRAY(unsigned int, window_byte_counts, pool->num_windows);
-    UPGRADE_FIXED_ARRAY(unsigned int, window_bitrate, pool->num_windows);
+    if (pool->feature_mask & FEAT_MASK_WINDOW) {
+        UPGRADE_FIXED_ARRAY(unsigned int, window_pkt_counts, pool->num_windows);
+        UPGRADE_FIXED_ARRAY(unsigned int, window_byte_counts, pool->num_windows);
+        UPGRADE_FIXED_ARRAY(unsigned int, window_bitrate, pool->num_windows);
+    }
 
-    UPGRADE_SEQ_ARRAY(unsigned int, burst_sizes);
-    UPGRADE_SEQ_ARRAY(unsigned long long, burst_durations);
-    UPGRADE_SEQ_ARRAY(unsigned long long, burst_intervals);
-    UPGRADE_SEQ_ARRAY(unsigned int, burst_packet_counts);
+    if (pool->feature_mask & FEAT_MASK_BURST) {
+        UPGRADE_SEQ_ARRAY(unsigned int, burst_sizes);
+        UPGRADE_SEQ_ARRAY(unsigned long long, burst_durations);
+        UPGRADE_SEQ_ARRAY(unsigned long long, burst_intervals);
+        UPGRADE_SEQ_ARRAY(unsigned int, burst_packet_counts);
+    }
 
-    UPGRADE_FIXED_ARRAY(double, resp_delays, pool->resp_delay_capacity);
+    if (pool->feature_mask & FEAT_MASK_IAT_RESPONSE) {
+        UPGRADE_FIXED_ARRAY(double, resp_delays, pool->resp_delay_capacity);
+    }
 
     #undef UPGRADE_SEQ_ARRAY
     #undef UPGRADE_FIXED_ARRAY
