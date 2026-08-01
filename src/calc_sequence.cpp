@@ -674,23 +674,36 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
     }
 
     // === enable_rate_sequences: 速率序列 (4 字段) ===
+    // 窗口数上限，防止长时间流分配过大临时内存（2000 × 8B × 2 = 32KB）
+    #define RATE_SEQ_MAX_WINDOWS 2000
+
     if (cfg->enable_rate_sequences) {
         unsigned int ts_count = 0, len_count = 0, dir_count = 0;
         unsigned long long* ts = (unsigned long long*)circular_buffer_get_array(&state->ts_seq, &ts_count);
         unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &len_count);
         signed char* dirs = (signed char*)circular_buffer_get_array(&state->dir_seq, &dir_count);
         if (ts && lens && dirs && ts_count == len_count && ts_count == dir_count && ts_count > 0) {
-            const unsigned long long win_us = 50000ULL;
             unsigned long long start = ts[0];
             unsigned long long end = ts[ts_count - 1];
-            unsigned int win_n = (unsigned int)((end - start) / win_us) + 1;
+            unsigned long long duration_us = end - start;
+
+            // 计算窗口数，超过上限时动态扩大窗口粒度
+            unsigned long long win_us = 50000ULL;
+            unsigned int win_n = (unsigned int)(duration_us / win_us) + 1;
+            if (win_n > RATE_SEQ_MAX_WINDOWS) {
+                win_n = RATE_SEQ_MAX_WINDOWS;
+                // 重新计算窗口粒度，保证覆盖完整流持续时间
+                win_us = duration_us / win_n;
+                if (win_us == 0) win_us = 1;
+            }
+
             double* up = (double*)calloc(win_n, sizeof(double));
             double* down = (double*)calloc(win_n, sizeof(double));
             if (up && down) {
                 for (unsigned int i = 0; i < ts_count; i++) {
                     unsigned int idx = (unsigned int)((ts[i] - start) / win_us);
                     if (idx >= win_n) idx = win_n - 1;
-                    double rate = (double)lens[i] * 8.0 / 0.05; // bps
+                    double rate = (double)lens[i] * 8.0 / ((double)win_us / 1000000.0);
                     if (dirs[i] > 0) up[idx] += rate;
                     else if (dirs[i] < 0) down[idx] += rate;
                 }
@@ -711,4 +724,6 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "uplink_rate_seq_len", state->last_uplink_rate_seq_len);
         cJSON_AddNumberToObject(output, "downlink_rate_seq_len", state->last_downlink_rate_seq_len);
     }
+
+    #undef RATE_SEQ_MAX_WINDOWS
 }
