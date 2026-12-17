@@ -9,6 +9,10 @@ set(SRC
     feature_config.cpp
     feature_config.h
     feature_stats.h
+    feat_state.h
+    flow_storage.cpp
+    utils/memory_pool.h
+    utils/scratch_buffer.h
     calc_basic.cpp
     calc_basic.h
     calc_iat.cpp

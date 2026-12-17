@@ -1,8 +1,6 @@
 #include "utils/fft.h"
 #include <limits.h>
-
-// 简化的 FFT 实现（实际项目可使用 kissfft 或 FFmpeg）
-// 这里提供框架，实际使用时需要替换为真正的 FFT 库
+#include <utility>
 
 static int compare_double(const void* a, const void* b)
 {
@@ -20,36 +18,35 @@ static int fft_butterfly(double* real, double* imag, int n)
         return -1;
     }
 
-    // 简化的 DFT 实现（O(n^2)，仅用于框架演示）
-    // 实际应使用 Cooley-Tukey FFT 算法（O(n log n)）
-
-    double* temp_real = (double*)malloc(n * sizeof(double));
-    double* temp_imag = (double*)malloc(n * sizeof(double));
-
-    if (!temp_real || !temp_imag) {
-        free(temp_real);
-        free(temp_imag);
-        return -1;
-    }
-
-    const double PI = 3.14159265358979323846;
-
-    for (int k = 0; k < n; k++) {
-        temp_real[k] = 0;
-        temp_imag[k] = 0;
-        for (int t = 0; t < n; t++) {
-            double angle = 2 * PI * k * t / n;
-            temp_real[k] += real[t] * cos(angle) + imag[t] * sin(angle);
-            temp_imag[k] += imag[t] * cos(angle) - real[t] * sin(angle);
+    // 输入已补零到 2 的幂，原地做基 2 FFT。全量长流不能再逐频点遍历所有包。
+    for (int i = 1, j = 0; i < n; ++i) {
+        int bit = n >> 1;
+        while (j & bit) {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if (i < j) {
+            std::swap(real[i], real[j]);
+            std::swap(imag[i], imag[j]);
         }
     }
-
-    memcpy(real, temp_real, n * sizeof(double));
-    memcpy(imag, temp_imag, n * sizeof(double));
-
-    free(temp_real);
-    free(temp_imag);
-
+    const double pi = 3.14159265358979323846;
+    for (int half = 1; half < n; half *= 2) {
+        for (int k = 0; k < half; ++k) {
+            const double angle = -pi * k / half;
+            const double wr = cos(angle), wi = sin(angle);
+            for (int i = k; i < n; i += 2 * half) {
+                const int j = i + half;
+                const double re = wr * real[j] - wi * imag[j];
+                const double im = wr * imag[j] + wi * real[j];
+                real[j] = real[i] - re;
+                imag[j] = imag[i] - im;
+                real[i] += re;
+                imag[i] += im;
+            }
+        }
+    }
     return 0;
 }
 
@@ -84,12 +81,6 @@ int fft_compute(unsigned int* input, int n, fft_result_t* result)
     for (int i = 0; i < n; i++) {
         real[i] = (double)input[i];
     }
-
-    // 执行 FFT（这里调用简化实现，实际应使用 kissfft）
-    // kissfft 调用示例:
-    // kissfft_cfg cfg = kissfft_alloc(fft_size, 0, NULL, NULL);
-    // kf_fft(cfg, (kiss_fft_cpx*)real, (kiss_fft_cpx*)real);
-    // kissfft_free(cfg);
 
     if (fft_butterfly(real, imag, fft_size) != 0) {
         free(real);

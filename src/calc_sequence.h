@@ -17,11 +17,6 @@ void calc_autocorr_packet_length(flow_feature_state_t* state,
                                   cJSON* output,
                                   int max_lag);
 
-// 计算 IAT 序列自相关
-void calc_autocorr_iat(flow_feature_state_t* state,
-                       cJSON* output,
-                       int max_lag);
-
 // 计算游程统计（连续相同长度包）
 void calc_run_length(flow_feature_state_t* state,
                      cJSON* output);

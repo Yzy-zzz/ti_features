@@ -136,6 +136,32 @@ typedef struct _ti_feature_config
 
 } ti_feature_config_t;
 
+static inline void feat_config_resolve_dependencies(ti_feature_config_t& cfg)
+{
+    if (cfg.run_mode && !cfg.max_seq_len) cfg.max_seq_len = DEFAULT_MAX_SEQ_LEN;
+    const bool raw = cfg.enable_sequence && cfg.enable_raw_sequences;
+    const bool stats = cfg.enable_sequence && cfg.enable_sequence_stats;
+    cfg.need_ts_seq = cfg.enable_sequence && (cfg.enable_chunk_sequences || cfg.enable_rate_sequences);
+    cfg.need_dir_seq = raw || stats || cfg.need_ts_seq;
+    cfg.need_l3_l4_payload_seq = raw;
+    cfg.need_pkt_len_seq = cfg.need_dir_seq || (cfg.enable_fft && cfg.enable_fft_global);
+    cfg.need_fwd_bwd_pkt_lens = (cfg.enable_basic && cfg.enable_basic_pkt_length) ||
+        (cfg.enable_fft && (cfg.enable_fft_fwd || cfg.enable_fft_bwd));
+
+    cfg.need_first_n = cfg.enable_basic &&
+        cfg.enable_basic_first_n;
+
+    cfg.need_payload_dir = cfg.enable_basic &&
+        cfg.enable_basic_payload_dir;
+
+    cfg.need_fwd_bwd_iats = cfg.enable_iat &&
+        cfg.enable_iat_fwd_bwd;
+
+    cfg.need_window_update = (cfg.enable_window && (cfg.enable_window_pkt || cfg.enable_window_byte)) ||
+        (cfg.enable_behavior && (cfg.enable_behavior_pattern || cfg.enable_behavior_bitrate));
+    cfg.need_iat_seq = (cfg.enable_iat && cfg.enable_iat_stats) || stats || raw;
+}
+
 // 全局配置实例
 extern ti_feature_config_t g_feat_config;
 

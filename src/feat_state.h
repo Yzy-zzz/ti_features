@@ -79,16 +79,12 @@ typedef struct _flow_feature_state
     // === 方向过滤的包长数组（用于计算分位数） ===
     unsigned int fwd_pkt_len_count;
     unsigned int bwd_pkt_len_count;
-    unsigned int fwd_pkt_len_capacity;
-    unsigned int bwd_pkt_len_capacity;
     unsigned int* fwd_pkt_lens;
     unsigned int* bwd_pkt_lens;
 
     // === 方向过滤的 IAT 数组（用于计算分位数） ===
     unsigned int fwd_iat_count;
     unsigned int bwd_iat_count;
-    unsigned int fwd_iat_capacity;
-    unsigned int bwd_iat_capacity;
     unsigned long long* fwd_iats;
     unsigned long long* bwd_iats;
 
@@ -108,8 +104,6 @@ typedef struct _flow_feature_state
 
     unsigned int fwd_payload_count;
     unsigned int bwd_payload_count;
-    unsigned int fwd_payload_capacity;
-    unsigned int bwd_payload_capacity;
     unsigned int* fwd_payload_sizes;
     unsigned int* bwd_payload_sizes;
 
@@ -132,37 +126,31 @@ typedef struct _flow_feature_state
     int ip_frag_count;
 
     // === 时间窗口统计 ===
-    unsigned int window_pkt_counts_offset;   // 各窗口包数（内存池中的偏移）
-    unsigned int window_byte_counts_offset;  // 各窗口字节数
-    unsigned int window_bitrate_offset;      // 各窗口比特率
+    unsigned long long* window_ids;         // 仅存非空窗口
     unsigned int* window_pkt_counts;
-    unsigned int* window_byte_counts;
-    unsigned int* window_bitrate;
+    unsigned long long* window_byte_counts;
+    double* window_bitrate;
     unsigned int window_size_ms;
     unsigned int num_windows;
-    unsigned int current_window;
     unsigned long long window_start_us;
+    unsigned long long max_window_id;
 
     // === Burst 检测状态 ===
     unsigned long long burst_start_us;
-    unsigned int burst_byte_count;
+    unsigned long long burst_byte_count;
     unsigned int burst_pkt_count;
     unsigned int burst_count;
-    unsigned int burst_sizes_offset;
-    unsigned long long burst_durations_offset;
-    unsigned long long burst_intervals_offset;
-    unsigned int burst_packet_counts_offset;
-    unsigned int* burst_sizes;
+    unsigned long long* burst_sizes;
+    unsigned long long burst_last_us;
+    unsigned long long burst_gap_us;
     unsigned long long* burst_durations;
     unsigned long long* burst_intervals;
     unsigned int* burst_packet_counts;
 
     // === 响应延迟状态 ===
     unsigned long long last_req_ts;          // 最后请求时间
-    unsigned long long last_resp_ts;         // 最后响应时间
-    unsigned int resp_delays_offset;         // 延迟采样数组（内存池偏移）
+    int has_request;
     unsigned int resp_delay_count;
-    unsigned int resp_delay_capacity;
     double* resp_delays;
 
     // === 序列数据（环形 buffer，数据内嵌在内存池中） ===
@@ -181,12 +169,13 @@ typedef struct _flow_feature_state
     circular_buffer_t payload_len_seq;       // Payload 长度序列（字节）
 
     // === 内存池管理（统一管理所有动态数组） ===
-    flow_mem_pool_t* mem_pool;               // 内存池指针
-
-    // === 临时计算 buffer 指针（特征计算时复用） ===
-    double* temp_double_buffer;              // 临时 double 数组
-    unsigned int temp_uint_buffer_size;      // 临时 uint 缓冲区大小
-    double* temp_double_buffer_2;            // 第二个临时 double 数组
+    unsigned char* sequence_data;
+    size_t sequence_bytes;
+    unsigned int sequence_capacity;
+    unsigned int sequence_packets;     // 全流前 N 包，所有方向共用这一个边界
+    unsigned int sequence_limit;       // 0 表示不主动限制
+    int sequence_truncated;
+    int rate_sequence_truncated;
 
     // === Payload 细粒度统计状态 ===
     running_stats_t payload_entropy_stats;
@@ -247,6 +236,18 @@ typedef struct _flow_feature_state
 
 // 初始化流状态
 int flow_state_init(flow_feature_state_t* state);
+
+// 协议解析后每包调用一次。只限制序列采集，在线统计继续更新。返回 -1 表示扩容失败。
+int flow_state_collect_packet(flow_feature_state_t* state, int direction, unsigned int pkt_len,
+                              unsigned int l3_len, unsigned int l4_len, unsigned int payload_len,
+                              unsigned long long ts_us);
+
+static inline void flow_sequence_push(flow_feature_state_t* state, circular_buffer_t* seq,
+                                      const void* value)
+{
+    if (!state->sequence_truncated && seq->data)
+        circular_buffer_push(seq, value);
+}
 
 // 释放流状态
 void flow_state_destroy(flow_feature_state_t* state);

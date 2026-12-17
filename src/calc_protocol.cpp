@@ -106,7 +106,7 @@ void calc_protocol_tcp_update(flow_feature_state_t* state,
 
     // TCP 窗口统计
     running_stats_update(&state->tcp_window_stats, (double)window);
-    circular_buffer_push(&state->tcp_window_seq, &window);
+    flow_sequence_push(state, &state->tcp_window_seq, &window);
 
     if (state->has_last_tcp_window) {
         if (tcph->ack && payload_len == 0 && window != state->last_tcp_window) {
@@ -148,11 +148,11 @@ void calc_protocol_ip_update(flow_feature_state_t* state,
 
     // TTL 统计
     running_stats_update(&state->ip_ttl_stats, (double)ttl);
-    circular_buffer_push(&state->ip_ttl_seq, &ttl);
+    flow_sequence_push(state, &state->ip_ttl_seq, &ttl);
 
     // ToS 统计
     running_stats_update(&state->ip_tos_stats, (double)tos);
-    circular_buffer_push(&state->ip_tos_seq, &tos);
+    flow_sequence_push(state, &state->ip_tos_seq, &tos);
 
     // 源 IP
     state->src_ip = iph->saddr;

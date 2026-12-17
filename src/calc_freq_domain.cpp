@@ -2,22 +2,14 @@
 #include "feature_config.h"
 #include "utils/fft.h"
 #include "utils/stats_utils.h"
+#include <stdexcept>
 
 // 计算全量包长序列 FFT
 int calc_fft_all(flow_feature_state_t* state, fft_result_t* result)
 {
-    unsigned int count;
-    unsigned int* seq = (unsigned int*)circular_buffer_get_array(
-        &state->pkt_len_seq, &count);
-
-    if (!seq || count < 2) {
-        if (seq) free(seq);
-        return -1;
-    }
-
-    int ret = fft_compute(seq, count, result);
-    free(seq);
-    return ret;
+    if (state->pkt_len_seq.count < 2) return -1;
+    return fft_compute(static_cast<unsigned int*>(state->pkt_len_seq.data),
+                       state->pkt_len_seq.count, result);
 }
 
 // 计算前向包 FFT
@@ -84,7 +76,9 @@ void calc_derived_fft(flow_feature_state_t* state, cJSON* output)
     // === enable_fft_global: 全局 FFT (20 维) ===
     if (cfg->enable_fft_global) {
         memset(&result, 0, sizeof(fft_result_t));
-        if (calc_fft_all(state, &result) == 0) {
+        if (state->pkt_len_seq.count >= 2) {
+            if (calc_fft_all(state, &result) != 0)
+                throw std::runtime_error("FFT failed: all");
             fft_get_top_k(&result, 5);
             output_fft_result(&result, output, "all");
         }
@@ -94,7 +88,9 @@ void calc_derived_fft(flow_feature_state_t* state, cJSON* output)
     // === enable_fft_fwd: 前向 FFT (19 维) ===
     if (cfg->enable_fft_fwd) {
         memset(&result, 0, sizeof(fft_result_t));
-        if (calc_fft_fwd(state, &result) == 0) {
+        if (state->fwd_pkt_len_count >= 2) {
+            if (calc_fft_fwd(state, &result) != 0)
+                throw std::runtime_error("FFT failed: fwd");
             fft_get_top_k(&result, 5);
 
             for (int i = 0; i < 5; i++) {
@@ -121,7 +117,9 @@ void calc_derived_fft(flow_feature_state_t* state, cJSON* output)
     // === enable_fft_bwd: 后向 FFT (19 维) ===
     if (cfg->enable_fft_bwd) {
         memset(&result, 0, sizeof(fft_result_t));
-        if (calc_fft_bwd(state, &result) == 0) {
+        if (state->bwd_pkt_len_count >= 2) {
+            if (calc_fft_bwd(state, &result) != 0)
+                throw std::runtime_error("FFT failed: bwd");
             fft_get_top_k(&result, 5);
 
             for (int i = 0; i < 5; i++) {

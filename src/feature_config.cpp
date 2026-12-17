@@ -48,7 +48,7 @@ int feat_config_init(void)
     memset(&g_feat_config, 0, sizeof(ti_feature_config_t));
 
     // 序列长度限制
-    g_feat_config.max_seq_len = DEFAULT_MAX_SEQ_LEN;
+    g_feat_config.max_seq_len = 0;
     g_feat_config.first_n_packets = DEFAULT_FIRST_N_PACKETS;
     g_feat_config.run_mode = 0;
 
@@ -165,7 +165,7 @@ int feat_config_read(const char* filename)
 
 
     // 基础配置
-    MESA_load_profile_uint_def(filename, "FEATURE", "max_seq_len", &g_feat_config.max_seq_len, DEFAULT_MAX_SEQ_LEN);
+    MESA_load_profile_uint_def(filename, "FEATURE", "max_seq_len", &g_feat_config.max_seq_len, 0);
     MESA_load_profile_uint_def(filename, "FEATURE", "first_n_packets", &g_feat_config.first_n_packets, DEFAULT_FIRST_N_PACKETS);
     MESA_load_profile_uint_def(filename, "FEATURE", "run_mode", &g_feat_config.run_mode, 0);
     MESA_load_profile_uint_def(filename, "FEATURE", "small_pkt_threshold", &g_feat_config.small_pkt_threshold, DEFAULT_SMALL_PKT_THRESHOLD);
@@ -370,37 +370,9 @@ int feat_config_read(const char* filename)
     // ============================================================================
     // 计算复合依赖标志（由多个子开关聚合，用于 per-packet 阶段跳过不需要的数据采集）
     // ============================================================================
-    g_feat_config.need_pkt_len_seq = g_feat_config.enable_fft_global ||
-        g_feat_config.enable_sequence_stats || g_feat_config.enable_raw_sequences ||
-        g_feat_config.enable_chunk_sequences || g_feat_config.enable_rate_sequences;
-
-    g_feat_config.need_dir_seq = g_feat_config.enable_sequence_stats ||
-        g_feat_config.enable_raw_sequences || g_feat_config.enable_chunk_sequences ||
-        g_feat_config.enable_rate_sequences;
-
-    g_feat_config.need_ts_seq = g_feat_config.enable_chunk_sequences ||
-        g_feat_config.enable_rate_sequences;
-
-    g_feat_config.need_l3_l4_payload_seq = g_feat_config.enable_raw_sequences;
-
-    g_feat_config.need_fwd_bwd_pkt_lens = g_feat_config.enable_basic_pkt_length ||
-        g_feat_config.enable_fft_fwd || g_feat_config.enable_fft_bwd;
-
-    g_feat_config.need_first_n = g_feat_config.enable_basic &&
-        g_feat_config.enable_basic_first_n;
-
-    g_feat_config.need_payload_dir = g_feat_config.enable_basic &&
-        g_feat_config.enable_basic_payload_dir;
-
-    g_feat_config.need_fwd_bwd_iats = g_feat_config.enable_iat &&
-        g_feat_config.enable_iat_fwd_bwd;
-
-    g_feat_config.need_window_update = g_feat_config.enable_window_pkt ||
-        g_feat_config.enable_window_byte || g_feat_config.enable_behavior_pattern ||
-        g_feat_config.enable_behavior_bitrate;
-
-    g_feat_config.need_iat_seq = g_feat_config.enable_iat_stats ||
-        g_feat_config.enable_sequence_stats || g_feat_config.enable_raw_sequences;
+    feat_config_resolve_dependencies(g_feat_config);
+    MESA_handle_runtime_log(g_feat_config.log_handle, RLOG_LV_INFO, TI_FEATURES,
+        "run_mode=%u, max_seq_len=%u (0=unlimited)", g_feat_config.run_mode, g_feat_config.max_seq_len);
 
     // 依赖校验：子开关被主开关覆盖时打印 WARNING
     if (!g_feat_config.enable_basic) {

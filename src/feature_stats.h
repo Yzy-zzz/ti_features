@@ -38,16 +38,16 @@ static inline void running_stats_init(running_stats_t* s)
 // 更新运行统计
 static inline void running_stats_update(running_stats_t* s, double x)
 {
-    s->count++;
-    double delta = x - s->mean;
-    s->mean += delta / s->count;
-    double delta2 = x - s->mean;
-    double delta3 = delta * delta2;
-
-    s->M2 += delta * delta2;
-    s->M3 += delta3 * delta2 - 3.0 * delta2 * delta2 * delta / s->count;
-    s->M4 += delta3 * delta2 * delta2 - 4.0 * delta3 * delta2 * delta / s->count
-             + 6.0 * delta2 * delta2 * delta2 / (s->count * s->count);
+    // Welford 高阶中心矩递推。更新 M4、M3 必须使用上一轮的 M2 和 M3。
+    const double n = (double)++s->count;
+    const double delta = x - s->mean;
+    const double step = delta / n;
+    const double step2 = step * step;
+    const double term = delta * step * (n - 1);
+    s->M4 += term * step2 * (n * n - 3 * n + 3) + 6 * step2 * s->M2 - 4 * step * s->M3;
+    s->M3 += term * step * (n - 2) - 3 * step * s->M2;
+    s->M2 += term;
+    s->mean += step;
 
     if (x < s->min_val) s->min_val = x;
     if (x > s->max_val) s->max_val = x;

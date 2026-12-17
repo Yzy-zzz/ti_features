@@ -1,42 +1,41 @@
 #include "calc_burst.h"
 #include "feature_config.h"
 
-// 更新 Burst 状态
+// 用最后一个已采集的包结束 burst，避免把后续空闲时间计入持续时间。
+static void finish_burst(flow_feature_state_t* state)
+{
+    if (state->burst_pkt_count > 1) {
+        const unsigned int index = state->burst_count++;
+        state->burst_sizes[index] = state->burst_byte_count;
+        state->burst_durations[index] = state->burst_last_us >= state->burst_start_us ?
+            state->burst_last_us - state->burst_start_us : 0;
+        state->burst_packet_counts[index] = state->burst_pkt_count;
+        if (index) state->burst_intervals[index - 1] = state->burst_gap_us;
+    }
+    state->burst_byte_count = 0;
+    state->burst_pkt_count = 0;
+}
+
 void calc_burst_update(flow_feature_state_t* state,
                        unsigned int pkt_len,
                        unsigned long long iat_us,
                        unsigned long long ts_us)
 {
-    ti_feature_config_t* cfg = feat_config_get();
-
-    if (iat_us <= cfg->burst_iat_threshold_us) {
-        // 当前 burst 继续
-        state->burst_byte_count += pkt_len;
-        state->burst_pkt_count++;
-    } else {
-        // burst 结束
-        if (state->burst_pkt_count > 1) {
-            unsigned int capacity = state->mem_pool ? state->mem_pool->actual_seq_len : cfg->max_seq_len;
-            if (state->burst_count < capacity) {
-                state->burst_sizes[state->burst_count] = state->burst_byte_count;
-                state->burst_durations[state->burst_count] = ts_us - state->burst_start_us;
-                state->burst_packet_counts[state->burst_count] = state->burst_pkt_count;
-                if (state->burst_count > 0) {
-                    state->burst_intervals[state->burst_count - 1] = iat_us;
-                }
-                state->burst_count++;
-            }
-        }
-        // 新 burst 开始
+    if (state->sequence_truncated) return;
+    if (iat_us > feat_config_get()->burst_iat_threshold_us) finish_burst(state);
+    if (!state->burst_pkt_count) {
         state->burst_start_us = ts_us;
-        state->burst_byte_count = pkt_len;
-        state->burst_pkt_count = 1;
+        state->burst_gap_us = iat_us;
     }
+    state->burst_last_us = ts_us;
+    state->burst_byte_count += pkt_len;
+    ++state->burst_pkt_count;
 }
 
 // 计算 Burst 统计特征
 void calc_burst_statistics(flow_feature_state_t* state, cJSON* output)
 {
+    finish_burst(state);
     cJSON_AddNumberToObject(output, "burst_count", state->burst_count);
 
     if (state->burst_count == 0) {
@@ -105,7 +104,7 @@ void calc_burst_statistics(flow_feature_state_t* state, cJSON* output)
 // 计算 Burstiness 指数
 double calc_burstiness_index(flow_feature_state_t* state)
 {
-    if (state->burst_count < 2) {
+    if (state->burst_count < 3) {
         return 0;
     }
 

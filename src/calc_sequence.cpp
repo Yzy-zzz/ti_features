@@ -1,14 +1,18 @@
 #include "calc_sequence.h"
 #include "feature_config.h"
-#include "utils/stats_utils.h"
+#include "utils/scratch_buffer.h"
 #include <math.h>
 #include <sstream>
 #include <set>
+#include <stdexcept>
+#include <vector>
+#include <algorithm>
 #include <string>
 
 static std::string serialize_uint_array(const unsigned int* arr, unsigned int n)
 {
     std::ostringstream oss;
+    oss.exceptions(std::ios::badbit | std::ios::failbit);
     for (unsigned int i = 0; i < n; i++) {
         if (i > 0) oss << ",";
         oss << arr[i];
@@ -19,6 +23,7 @@ static std::string serialize_uint_array(const unsigned int* arr, unsigned int n)
 static std::string serialize_ull_array(const unsigned long long* arr, unsigned int n)
 {
     std::ostringstream oss;
+    oss.exceptions(std::ios::badbit | std::ios::failbit);
     for (unsigned int i = 0; i < n; i++) {
         if (i > 0) oss << ",";
         oss << arr[i];
@@ -29,6 +34,7 @@ static std::string serialize_ull_array(const unsigned long long* arr, unsigned i
 static std::string serialize_dir_array(const signed char* arr, unsigned int n)
 {
     std::ostringstream oss;
+    oss.exceptions(std::ios::badbit | std::ios::failbit);
     for (unsigned int i = 0; i < n; i++) {
         if (i > 0) oss << ",";
         oss << (int)arr[i];
@@ -39,6 +45,7 @@ static std::string serialize_dir_array(const signed char* arr, unsigned int n)
 static std::string serialize_double_array(const double* arr, unsigned int n)
 {
     std::ostringstream oss;
+    oss.exceptions(std::ios::badbit | std::ios::failbit);
     for (unsigned int i = 0; i < n; i++) {
         if (i > 0) oss << ",";
         oss << arr[i];
@@ -95,107 +102,25 @@ void calc_autocorr_packet_length(flow_feature_state_t* state,
     free(seq);
 }
 
-// 计算 IAT 序列自相关
-void calc_autocorr_iat(flow_feature_state_t* state,
-                       cJSON* output,
-                       int max_lag)
-{
-    unsigned int count;
-    unsigned long long* seq = (unsigned long long*)circular_buffer_get_array(
-        &state->iat_seq, &count);
-
-    if (!seq || count <= (unsigned int)max_lag) {
-        if (seq) free(seq);
-        return;
-    }
-
-    // 转为 double 数组
-    double* dbl_seq = (double*)malloc(count * sizeof(double));
-    for (unsigned int i = 0; i < count; i++) {
-        dbl_seq[i] = (double)seq[i];
-    }
-    free(seq);
-
-    // 计算自相关（简化实现）
-    // 实际应使用与 calc_autocorr 类似的函数
-
-    free(dbl_seq);
-}
-
 // 计算游程统计
 void calc_run_length(flow_feature_state_t* state,
                      cJSON* output)
 {
-    unsigned int count;
-    unsigned int* seq = (unsigned int*)circular_buffer_get_array(
-        &state->pkt_len_seq, &count);
-
-    if (!seq || count == 0) {
-        if (seq) free(seq);
-        return;
-    }
-
-    if (count == 1) {
-        cJSON_AddNumberToObject(output, "length_run_mean", 1);
-        cJSON_AddNumberToObject(output, "length_run_std", 0);
-        cJSON_AddNumberToObject(output, "length_run_min", 1);
-        cJSON_AddNumberToObject(output, "length_run_max", 1);
-        cJSON_AddNumberToObject(output, "length_run_median", 1);
-        cJSON_AddNumberToObject(output, "length_run_q1", 1);
-        cJSON_AddNumberToObject(output, "length_run_q3", 1);
-        cJSON_AddNumberToObject(output, "length_run_skew", 0);
-        cJSON_AddNumberToObject(output, "length_run_kurt", 0);
-        free(seq);
-        return;
-    }
-
-    unsigned int* runs = (unsigned int*)malloc(count * sizeof(unsigned int));
-    unsigned int run_n = 0;
+    const unsigned int count = state->pkt_len_seq.count;
+    if (!count) return;
+    const unsigned int* seq = static_cast<const unsigned int*>(state->pkt_len_seq.data);
+    std::vector<double> runs;
     unsigned int cur = 1;
-    for (unsigned int i = 1; i < count; i++) {
-        if (seq[i] == seq[i - 1]) cur++;
+    for (unsigned int i = 1; i < count; ++i) {
+        if (seq[i] == seq[i - 1]) ++cur;
         else {
-            runs[run_n++] = cur;
+            runs.push_back(cur);
             cur = 1;
         }
     }
-    runs[run_n++] = cur;
-
-    double sum = 0, sum_sq = 0;
-    unsigned int min_v = runs[0], max_v = runs[0];
-    double* runs_d = (double*)malloc(run_n * sizeof(double));
-    for (unsigned int i = 0; i < run_n; i++) {
-        sum += runs[i];
-        sum_sq += (double)runs[i] * runs[i];
-        if (runs[i] < min_v) min_v = runs[i];
-        if (runs[i] > max_v) max_v = runs[i];
-        runs_d[i] = (double)runs[i];
-    }
-    double mean = sum / run_n;
-    double std = (run_n > 1) ? sqrt((sum_sq - run_n * mean * mean) / (run_n - 1)) : 0;
-
-    unsigned int* sorted = copy_and_sort_uint(runs, run_n);
-    cJSON_AddNumberToObject(output, "length_run_mean", mean);
-    cJSON_AddNumberToObject(output, "length_run_std", std);
-    cJSON_AddNumberToObject(output, "length_run_min", min_v);
-    cJSON_AddNumberToObject(output, "length_run_max", max_v);
-    if (sorted) {
-        cJSON_AddNumberToObject(output, "length_run_median", calc_median_uint(sorted, run_n));
-        cJSON_AddNumberToObject(output, "length_run_q1", calc_q1_uint(sorted, run_n));
-        cJSON_AddNumberToObject(output, "length_run_q3", calc_q3_uint(sorted, run_n));
-        free(sorted);
-    } else {
-        cJSON_AddNumberToObject(output, "length_run_median", mean);
-        cJSON_AddNumberToObject(output, "length_run_q1", mean);
-        cJSON_AddNumberToObject(output, "length_run_q3", mean);
-    }
-    cJSON_AddNumberToObject(output, "length_run_skew", calc_skewness(runs_d, run_n, mean, std));
-    cJSON_AddNumberToObject(output, "length_run_kurt", calc_kurtosis(runs_d, run_n, mean, std));
-
-    free(runs_d);
-    free(runs);
-
-    free(seq);
+    runs.push_back(cur);
+    std::sort(runs.begin(), runs.end());
+    add_sorted_statistics(output, "length_run", runs.data(), (int)runs.size());
 }
 
 // 计算 LZ78 复杂度
@@ -577,40 +502,40 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
         }
     }
 
+    // 采集期只追加，不覆盖。只读视图在本次输出完成前有效。
+    const unsigned int len_count = state->pkt_len_seq.count;
+    const unsigned int dir_count = state->dir_seq.count;
+    const unsigned int ts_count = state->ts_seq.count;
+    const unsigned int* lens = static_cast<const unsigned int*>(state->pkt_len_seq.data);
+    const signed char* dirs = static_cast<const signed char*>(state->dir_seq.data);
+    const unsigned long long* ts = static_cast<const unsigned long long*>(state->ts_seq.data);
+    const bool aligned = ts_count && ts_count == len_count && ts_count == dir_count;
+
     // === enable_raw_sequences: 原始序列输出 (4 字段) ===
     if (cfg->enable_raw_sequences) {
-        unsigned int len_count = 0, iat_count = 0, dir_count = 0;
-        unsigned int l3_count = 0, l4_count = 0, payload_len_count = 0;
-        //获取一些序列(长度、IAT、方向、L3/L4/Payload长度等)，并序列化为字符串输出
-        unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &len_count);
-        unsigned long long* iats = (unsigned long long*)circular_buffer_get_array(&state->iat_seq, &iat_count);
-        signed char* dirs = (signed char*)circular_buffer_get_array(&state->dir_seq, &dir_count);
-        unsigned int* l3_lens = (unsigned int*)circular_buffer_get_array(&state->l3_len_seq, &l3_count);
-        unsigned int* l4_lens = (unsigned int*)circular_buffer_get_array(&state->l4_len_seq, &l4_count);
-        unsigned int* payload_lens = (unsigned int*)circular_buffer_get_array(&state->payload_len_seq, &payload_len_count);
-
+        const unsigned int iat_count = state->iat_seq.count;
+        const unsigned long long* iats = static_cast<const unsigned long long*>(state->iat_seq.data);
+        const unsigned int* l3_lens = static_cast<const unsigned int*>(state->l3_len_seq.data);
+        const unsigned int* l4_lens = static_cast<const unsigned int*>(state->l4_len_seq.data);
+        const unsigned int* payload_lens = static_cast<const unsigned int*>(state->payload_len_seq.data);
         if (lens) {
             std::string seq = serialize_uint_array(lens, len_count);
             cJSON_AddStringToObject(output, "packet_length_seq", seq.c_str());
         }
-        if (iats) {
+        if (iats && iat_count) {
             std::string seq = serialize_ull_array(iats, iat_count);
             cJSON_AddStringToObject(output, "packet_iat_seq", seq.c_str());
         }
         if (dirs) {
             std::string seq = serialize_dir_array(dirs, dir_count);
             cJSON_AddStringToObject(output, "packet_direction_seq", seq.c_str());
-            free(dirs);
         }
 
         // L2/L3/L4/Payload/IAT 组合序列
         if (l3_lens && l4_lens && payload_lens) {
-            unsigned int n = l3_count;
-            if (l4_count < n) n = l4_count;
-            if (payload_len_count < n) n = payload_len_count;
-            if (lens && len_count < n) n = len_count;
-
+            const unsigned int n = len_count;
             std::ostringstream l2l3l4pl_iat;
+            l2l3l4pl_iat.exceptions(std::ios::badbit | std::ios::failbit);
             for (unsigned int i = 0; i < n; i++) {
                 if (i > 0) l2l3l4pl_iat << ",";
                 unsigned long long iat_v = (i == 0) ? 0ULL : ((i - 1 < iat_count) ? iats[i - 1] : 0ULL);
@@ -626,28 +551,20 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
             cJSON_AddStringToObject(output, "l2l3l4pl_iat", l2l3l4pl_iat.str().c_str());
         }
 
-        if (lens) free(lens);
-        if (l3_lens) free(l3_lens);
-        if (l4_lens) free(l4_lens);
-        if (payload_lens) free(payload_lens);
-        if (iats) free(iats);
     }
 
     // === enable_chunk_sequences: chunk 序列 (2 字段) ===
     if (cfg->enable_chunk_sequences) {
-        unsigned int ts_count = 0, len_count = 0, dir_count = 0;
-        unsigned long long* ts = (unsigned long long*)circular_buffer_get_array(&state->ts_seq, &ts_count);
-        unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &len_count);
-        signed char* dirs = (signed char*)circular_buffer_get_array(&state->dir_seq, &dir_count);
-        if (ts && lens && dirs && ts_count == len_count && ts_count == dir_count && ts_count > 0) {
+        if (aligned) {
             // dl_chunk_seq：按方向切换或大IAT切分，记录每chunk字节和
             std::ostringstream chunk_oss;
+            chunk_oss.exceptions(std::ios::badbit | std::ios::failbit);
             unsigned long long last_ts = ts[0];
             signed char last_dir = dirs[0];
             unsigned long long chunk_bytes = lens[0];
             unsigned int chunk_count = 0;
             for (unsigned int i = 1; i < ts_count; i++) {
-                unsigned long long iat = ts[i] - last_ts;
+                unsigned long long iat = ts[i] >= last_ts ? ts[i] - last_ts : 0;
                 if (dirs[i] != last_dir || iat > 100000) {
                     if (chunk_count > 0) chunk_oss << ",";
                     chunk_oss << chunk_bytes;
@@ -666,64 +583,39 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
             cJSON_AddStringToObject(output, "dl_chunk_seq", chunk_oss.str().c_str());
             state->last_dl_chunk_count = chunk_count;
         }
-        if (ts) free(ts);
-        if (lens) free(lens);
-        if (dirs) free(dirs);
 
         cJSON_AddNumberToObject(output, "dl_chunk_seq_len", state->last_dl_chunk_count);
     }
 
     // === enable_rate_sequences: 速率序列 (4 字段) ===
-    // 窗口数上限，防止长时间流分配过大临时内存（2000 × 8B × 2 = 32KB）
-    #define RATE_SEQ_MAX_WINDOWS 2000
-
     if (cfg->enable_rate_sequences) {
-        unsigned int ts_count = 0, len_count = 0, dir_count = 0;
-        unsigned long long* ts = (unsigned long long*)circular_buffer_get_array(&state->ts_seq, &ts_count);
-        unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &len_count);
-        signed char* dirs = (signed char*)circular_buffer_get_array(&state->dir_seq, &dir_count);
-        if (ts && lens && dirs && ts_count == len_count && ts_count == dir_count && ts_count > 0) {
-            unsigned long long start = ts[0];
-            unsigned long long end = ts[ts_count - 1];
-            unsigned long long duration_us = end - start;
-
-            // 计算窗口数，超过上限时动态扩大窗口粒度
-            unsigned long long win_us = 50000ULL;
-            unsigned int win_n = (unsigned int)(duration_us / win_us) + 1;
-            if (win_n > RATE_SEQ_MAX_WINDOWS) {
-                win_n = RATE_SEQ_MAX_WINDOWS;
-                // 重新计算窗口粒度，保证覆盖完整流持续时间
-                win_us = duration_us / win_n;
-                if (win_us == 0) win_us = 1;
+        if (aligned) {
+            const unsigned long long win_us = 50000ULL;
+            const unsigned long long start = ts[0];
+            const unsigned long long end = *std::max_element(ts, ts + ts_count);
+            unsigned long long windows = (end - start) / win_us + 1;
+            // 时间跨度独立于包数。受限模式同时限制密集速率序列，不把截断部分挤进最后一个窗口。
+            if (state->sequence_limit && windows > state->sequence_limit) {
+                windows = state->sequence_limit;
+                state->rate_sequence_truncated = 1;
             }
-
-            double* up = (double*)calloc(win_n, sizeof(double));
-            double* down = (double*)calloc(win_n, sizeof(double));
-            if (up && down) {
-                for (unsigned int i = 0; i < ts_count; i++) {
-                    unsigned int idx = (unsigned int)((ts[i] - start) / win_us);
-                    if (idx >= win_n) idx = win_n - 1;
-                    double rate = (double)lens[i] * 8.0 / ((double)win_us / 1000000.0);
-                    if (dirs[i] > 0) up[idx] += rate;
-                    else if (dirs[i] < 0) down[idx] += rate;
-                }
-                std::string up_seq = serialize_double_array(up, win_n);
-                std::string down_seq = serialize_double_array(down, win_n);
-                cJSON_AddStringToObject(output, "uplink_rate_seq", up_seq.c_str());
-                cJSON_AddStringToObject(output, "downlink_rate_seq", down_seq.c_str());
-                state->last_uplink_rate_seq_len = win_n;
-                state->last_downlink_rate_seq_len = win_n;
+            if (windows > INT_MAX) throw std::length_error("rate sequence exceeds INT_MAX");
+            const unsigned int win_n = (unsigned int)windows;
+            std::vector<double> up(win_n), down(win_n);
+            for (unsigned int i = 0; i < ts_count; i++) {
+                const unsigned long long idx = ts[i] >= start ? (ts[i] - start) / win_us : 0;
+                if (idx >= win_n) continue;
+                double rate = (double)lens[i] * 8.0 / 0.05; // bps
+                if (dirs[i] > 0) up[idx] += rate;
+                else if (dirs[i] < 0) down[idx] += rate;
             }
-            if (up) free(up);
-            if (down) free(down);
+            cJSON_AddStringToObject(output, "uplink_rate_seq", serialize_double_array(up.data(), win_n).c_str());
+            cJSON_AddStringToObject(output, "downlink_rate_seq", serialize_double_array(down.data(), win_n).c_str());
+            state->last_uplink_rate_seq_len = win_n;
+            state->last_downlink_rate_seq_len = win_n;
         }
-        if (ts) free(ts);
-        if (lens) free(lens);
-        if (dirs) free(dirs);
 
         cJSON_AddNumberToObject(output, "uplink_rate_seq_len", state->last_uplink_rate_seq_len);
         cJSON_AddNumberToObject(output, "downlink_rate_seq_len", state->last_downlink_rate_seq_len);
     }
-
-    #undef RATE_SEQ_MAX_WINDOWS
 }
