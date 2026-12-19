@@ -225,15 +225,10 @@ void calc_derived_basic(flow_feature_state_t* state, cJSON* output)
 
     // === enable_basic_ratios: 基础比率 (5 维) ===
     if (cfg->enable_basic_ratios) {
-        // 前后向包数比
-        double fwd_bwd_pkt_ratio = (state->bwd_packets > 0) ?
-            (double)state->fwd_packets / state->bwd_packets : INFINITY;
-        cJSON_AddNumberToObject(output, "fwd_bwd_packet_ratio", fwd_bwd_pkt_ratio);
-
-        // 前后向字节比
-        double fwd_bwd_byte_ratio = (state->bwd_bytes > 0) ?
-            (double)state->fwd_bytes / state->bwd_bytes : INFINITY;
-        cJSON_AddNumberToObject(output, "fwd_bwd_byte_ratio", fwd_bwd_byte_ratio);
+        cJSON_AddNumberToObject(output, "fwd_bwd_packet_ratio",
+            feature_ratio(state->fwd_packets, state->bwd_packets));
+        cJSON_AddNumberToObject(output, "fwd_bwd_byte_ratio",
+            feature_ratio(state->fwd_bytes, state->bwd_bytes));
 
         // 平均包长
         double avg_pkt_len = (state->total_packets > 0) ?
@@ -255,10 +250,8 @@ void calc_derived_basic(flow_feature_state_t* state, cJSON* output)
     if (cfg->enable_basic_payload_dir) {
         // 前向 payload 统计
         cJSON_AddNumberToObject(output, "fwd_total_payload", state->fwd_payload_bytes);
-        if (state->fwd_packets > 0) {
-            cJSON_AddNumberToObject(output, "fwd_payload_mean",
-                (double)state->fwd_payload_bytes / state->fwd_packets);
-        }
+        cJSON_AddNumberToObject(output, "fwd_payload_mean",
+            feature_ratio(state->fwd_payload_bytes, state->fwd_packets));
 
         cJSON_AddNumberToObject(output, "fwd_payload_std", running_stats_std(&state->fwd_payload_stats));
         cJSON_AddNumberToObject(output, "fwd_payload_min",
@@ -268,10 +261,8 @@ void calc_derived_basic(flow_feature_state_t* state, cJSON* output)
 
         // 后向 payload 统计
         cJSON_AddNumberToObject(output, "bwd_total_payload", state->bwd_payload_bytes);
-        if (state->bwd_packets > 0) {
-            cJSON_AddNumberToObject(output, "bwd_payload_mean",
-                (double)state->bwd_payload_bytes / state->bwd_packets);
-        }
+        cJSON_AddNumberToObject(output, "bwd_payload_mean",
+            feature_ratio(state->bwd_payload_bytes, state->bwd_packets));
 
         cJSON_AddNumberToObject(output, "bwd_payload_std", running_stats_std(&state->bwd_payload_stats));
         cJSON_AddNumberToObject(output, "bwd_payload_min",
@@ -280,24 +271,22 @@ void calc_derived_basic(flow_feature_state_t* state, cJSON* output)
             (state->bwd_payload_stats.count > 0) ? state->bwd_payload_stats.max_val : 0);
 
         // 在线矩覆盖所有非空载荷，排序只使用采集到的前缀。
-        if (state->fwd_payload_stats.count) {
-            cJSON_AddNumberToObject(output, "fwd_payload_skew", running_stats_skew(&state->fwd_payload_stats));
-            cJSON_AddNumberToObject(output, "fwd_payload_kurt", running_stats_kurt(&state->fwd_payload_stats));
-        }
-        if (state->bwd_payload_stats.count) {
-            cJSON_AddNumberToObject(output, "bwd_payload_skew", running_stats_skew(&state->bwd_payload_stats));
-            cJSON_AddNumberToObject(output, "bwd_payload_kurt", running_stats_kurt(&state->bwd_payload_stats));
-        }
+        cJSON_AddNumberToObject(output, "fwd_payload_skew",
+            state->fwd_payload_stats.count ? running_stats_skew(&state->fwd_payload_stats) : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "fwd_payload_kurt",
+            state->fwd_payload_stats.count ? running_stats_kurt(&state->fwd_payload_stats) : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "bwd_payload_skew",
+            state->bwd_payload_stats.count ? running_stats_skew(&state->bwd_payload_stats) : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "bwd_payload_kurt",
+            state->bwd_payload_stats.count ? running_stats_kurt(&state->bwd_payload_stats) : MISSING_FEATURE);
         FeatureScratch scratch(MAX(state->fwd_payload_count, state->bwd_payload_count));
-        if (state->fwd_payload_count)
-            add_quantiles(output, "fwd_payload", scratch.sorted(state->fwd_payload_sizes,
-                state->fwd_payload_count), state->fwd_payload_count);
-        if (state->bwd_payload_count)
-            add_quantiles(output, "bwd_payload", scratch.sorted(state->bwd_payload_sizes,
-                state->bwd_payload_count), state->bwd_payload_count);
+        add_quantiles(output, "fwd_payload", scratch.sorted(state->fwd_payload_sizes,
+            state->fwd_payload_count), state->fwd_payload_count);
+        add_quantiles(output, "bwd_payload", scratch.sorted(state->bwd_payload_sizes,
+            state->bwd_payload_count), state->bwd_payload_count);
     }
 
-    if (cfg->enable_basic_first_n && state->first_n_count) {
+    if (cfg->enable_basic_first_n) {
         FeatureScratch scratch(state->first_n_count);
         add_sorted_statistics(output, "first_n_packets_length",
             scratch.sorted(state->first_n_lens, state->first_n_count), state->first_n_count);
@@ -320,19 +309,15 @@ void calc_derived_basic(flow_feature_state_t* state, cJSON* output)
         FeatureScratch scratch(MAX(state->fwd_pkt_len_count, state->bwd_pkt_len_count));
         running_stats_t& fwd = state->fwd_pkt_len.fwd;
         running_stats_t& bwd = state->bwd_pkt_len.bwd;
-        if (fwd.count) {
-            add_moments(output, "fwd_packet_length", fwd);
-            cJSON_AddNumberToObject(output, "fwd_packet_length_cv", running_stats_cv(&fwd));
-        }
-        if (bwd.count) {
-            add_moments(output, "bwd_packet_length", bwd);
-            cJSON_AddNumberToObject(output, "bwd_packet_length_cv", running_stats_cv(&bwd));
-        }
-        if (state->fwd_pkt_len_count)
-            add_quantiles(output, "fwd_packet_length", scratch.sorted(state->fwd_pkt_lens,
-                state->fwd_pkt_len_count), state->fwd_pkt_len_count);
-        if (state->bwd_pkt_len_count)
-            add_quantiles(output, "bwd_packet_length", scratch.sorted(state->bwd_pkt_lens,
-                state->bwd_pkt_len_count), state->bwd_pkt_len_count);
+        add_moments(output, "fwd_packet_length", fwd);
+        cJSON_AddNumberToObject(output, "fwd_packet_length_cv",
+            fwd.count ? running_stats_cv(&fwd) : MISSING_FEATURE);
+        add_moments(output, "bwd_packet_length", bwd);
+        cJSON_AddNumberToObject(output, "bwd_packet_length_cv",
+            bwd.count ? running_stats_cv(&bwd) : MISSING_FEATURE);
+        add_quantiles(output, "fwd_packet_length", scratch.sorted(state->fwd_pkt_lens,
+            state->fwd_pkt_len_count), state->fwd_pkt_len_count);
+        add_quantiles(output, "bwd_packet_length", scratch.sorted(state->bwd_pkt_lens,
+            state->bwd_pkt_len_count), state->bwd_pkt_len_count);
     }
 }

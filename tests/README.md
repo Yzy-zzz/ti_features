@@ -14,3 +14,22 @@ MinGW 可加上 `-static` 并将可执行文件名改为 `tests/long_flows.exe`�
 ```sh
 python tests/replay.py tests/long_flows example.pcap
 ```
+
+## JSON 字段一致性回归测试
+
+`feature_keys.cpp` 使用相同的 cJSON 测试适配层，实际编译 9 个特征模块，包括协议和载荷统计。需要 zlib 开发库。Linux 下可在插件根目录运行以下命令。
+
+```sh
+g++ -std=c++11 -Wall -Wextra -O2 -I src -include tests/standalone.h tests/feature_keys.cpp src/flow_storage.cpp src/calc_*.cpp src/utils/circular_buffer.cpp src/utils/fft.cpp -lz -o tests/feature_keys
+./tests/feature_keys
+```
+
+Windows 下可使用 MinGW 和 PowerShell。仅测试时加入 `tests/mingw`，其中的包头结构只提供计算函数读取的字段，不能用于解析原始网络包。
+
+```powershell
+$files = (Get-ChildItem -Path src/calc_*.cpp).FullName
+g++ -std=c++11 -Wall -Wextra -O2 -static -I src -I tests/mingw -include tests/standalone.h tests/feature_keys.cpp src/flow_storage.cpp $files src/utils/circular_buffer.cpp src/utils/fft.cpp -lz -lws2_32 -o tests/feature_keys.exe
+./tests/feature_keys.exe
+```
+
+测试按数值和字符串分别比较键集合，并检查重复写入、缺失值和真实零值。覆盖 TCP、UDP、单包、单向、空载荷、无方向、相同时间戳、前缀截断、无窗口和关闭子开关。全开时模块共输出 502 个键，另有 22 个入口字段由 `ti_features.cpp` 写入，不在该测试范围内。

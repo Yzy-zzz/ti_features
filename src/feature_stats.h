@@ -7,6 +7,20 @@
 #include <math.h>
 #include "ti_features.h"
 #include "feature_config.h"
+#include <cmath>
+
+// JSON 中缺失的数值用有符号浮点常量，避免与无符号计数做条件运算时变成 UINT_MAX。
+static constexpr double MISSING_FEATURE = -1.0;
+
+static inline double feature_ratio(double numerator, double denominator)
+{
+    return denominator ? numerator / denominator : MISSING_FEATURE;
+}
+
+static inline double finite_feature(double value)
+{
+    return std::isfinite(value) ? value : MISSING_FEATURE;
+}
 
 // ============================================================================
 // 运行统计结构 - Welford 在线算法

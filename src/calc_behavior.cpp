@@ -1,6 +1,6 @@
 #include "calc_behavior.h"
 #include "feature_config.h"
-#include "utils/stats_utils.h"
+#include "utils/scratch_buffer.h"
 
 // 判断是否为交互式会话
 int is_interactive_session(double avg_response_delay_ms)
@@ -68,125 +68,73 @@ void calc_derived_behavior(flow_feature_state_t* state, cJSON* output)
 
     // === enable_behavior_basic: 基础行为 (6 维) ===
     if (cfg->enable_behavior_basic) {
-        double duration_s = (double)(state->last_pkt_us - state->flow_start_us) / 1000000.0;
+        const double duration_s = state->last_pkt_us >= state->flow_start_us ?
+            (state->last_pkt_us - state->flow_start_us) / 1000000.0 : 0;
+        const double throughput = duration_s ? state->total_bytes / duration_s / 1024 : MISSING_FEATURE;
         cJSON_AddNumberToObject(output, "flow_duration", duration_s);
-
-        if (duration_s > 0) {
-            double avg_bitrate = (double)state->total_bytes * 8 / duration_s;
-            cJSON_AddNumberToObject(output, "avg_bitrate", avg_bitrate);
-            cJSON_AddNumberToObject(output, "avg_packet_rate",
-                (double)state->total_packets / duration_s);
-            cJSON_AddNumberToObject(output, "avg_throughput",
-                (double)state->total_bytes / duration_s / 1024);
-
-            cJSON_AddNumberToObject(output, "is_bulk_transfer",
-                is_bulk_transfer((double)state->total_bytes / duration_s / 1024));
-
-            cJSON_AddNumberToObject(output, "short_connection_ratio",
-                is_short_connection(duration_s) ? 1 : 0);
-        }
+        cJSON_AddNumberToObject(output, "avg_bitrate", feature_ratio(state->total_bytes * 8.0, duration_s));
+        cJSON_AddNumberToObject(output, "avg_packet_rate", feature_ratio(state->total_packets, duration_s));
+        cJSON_AddNumberToObject(output, "avg_throughput", throughput);
+        cJSON_AddNumberToObject(output, "is_bulk_transfer",
+            duration_s ? is_bulk_transfer(throughput) : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "short_connection_ratio",
+            duration_s ? is_short_connection(duration_s) : MISSING_FEATURE);
     }
 
     // === enable_behavior_pattern: 流模式 (8 维) ===
     if (cfg->enable_behavior_pattern) {
         double asymmetry = calc_flow_asymmetry_ratio(state->fwd_bytes, state->bwd_bytes);
-        cJSON_AddNumberToObject(output, "flow_asymmetry_ratio", asymmetry);
+        // 仅在数值输出时替换无穷大，保留单向流原有的模式分类。
+        cJSON_AddNumberToObject(output, "flow_asymmetry_ratio", finite_feature(asymmetry));
         cJSON_AddStringToObject(output, "flow_pattern", get_flow_pattern(asymmetry));
 
         double iat_cv = running_stats_cv(&state->iat_stats);
         cJSON_AddNumberToObject(output, "has_regular_intervals",
             has_regular_intervals(iat_cv) ? 1 : 0);
 
-        if (state->total_packets > 0) {
-            cJSON_AddNumberToObject(output, "protocol_tcp_ratio",
-                (double)state->tcp_packets / state->total_packets);
-            cJSON_AddNumberToObject(output, "protocol_udp_ratio",
-                (double)state->udp_packets / state->total_packets);
-            cJSON_AddNumberToObject(output, "protocol_icmp_ratio",
-                (double)state->icmp_packets / state->total_packets);
-            cJSON_AddNumberToObject(output, "protocol_other_ratio",
-                (double)(state->total_packets - state->tcp_packets - state->udp_packets - state->icmp_packets) /
-                state->total_packets);
-        }
+        cJSON_AddNumberToObject(output, "protocol_tcp_ratio",
+            feature_ratio(state->tcp_packets, state->total_packets));
+        cJSON_AddNumberToObject(output, "protocol_udp_ratio",
+            feature_ratio(state->udp_packets, state->total_packets));
+        cJSON_AddNumberToObject(output, "protocol_icmp_ratio",
+            feature_ratio(state->icmp_packets, state->total_packets));
+        cJSON_AddNumberToObject(output, "protocol_other_ratio",
+            feature_ratio(state->total_packets - state->tcp_packets - state->udp_packets - state->icmp_packets,
+                          state->total_packets));
 
-        // peak_bitrate 也属于 pattern 模块
-        unsigned int valid = 0;
-        for (unsigned int i = 0; i < state->num_windows; i++) {
-            if (state->window_pkt_counts[i] > 0) valid++;
-        }
-        if (valid > 0) {
-            double max_v = 0;
-            for (unsigned int i = 0; i < state->num_windows; i++) {
-                if (state->window_pkt_counts[i] > 0) {
-                    double v = (double)state->window_bitrate[i];
-                    if (v > max_v) max_v = v;
-                }
-            }
-            cJSON_AddNumberToObject(output, "peak_bitrate", max_v);
-        }
+        // 稀疏窗口只存非空窗口。
+        double peak = MISSING_FEATURE;
+        for (unsigned int i = 0; i < state->num_windows; ++i)
+            peak = std::max(peak, state->window_bitrate[i]);
+        cJSON_AddNumberToObject(output, "peak_bitrate", peak);
     }
 
-    // === enable_behavior_bitrate: 瞬时比特率统计 (15 维) ===
     if (cfg->enable_behavior_bitrate) {
-        unsigned int valid = 0;
-        for (unsigned int i = 0; i < state->num_windows; i++) {
-            if (state->window_pkt_counts[i] > 0) {
-                valid++;
-            }
+        const unsigned int n = state->num_windows;
+        FeatureScratch scratch(n);
+        double* sorted = scratch.sorted(state->window_bitrate, n);
+        double sum = 0, sum_sq = 0;
+        for (unsigned int i = 0; i < n; ++i) {
+            const double value = state->window_bitrate[i];
+            sum += value;
+            sum_sq += value * value;
         }
-
-        if (valid > 0) {
-            double* bitrate_vals = (double*)malloc(valid * sizeof(double));
-            if (bitrate_vals) {
-                double sum = 0, sum_sq = 0;
-                double min_v = 0, max_v = 0;
-                unsigned int idx = 0;
-                for (unsigned int i = 0; i < state->num_windows; i++) {
-                    if (state->window_pkt_counts[i] > 0) {
-                        double v = (double)state->window_bitrate[i];
-                        bitrate_vals[idx++] = v;
-                        sum += v;
-                        sum_sq += v * v;
-                        if (idx == 1) {
-                            min_v = max_v = v;
-                        } else {
-                            if (v < min_v) min_v = v;
-                            if (v > max_v) max_v = v;
-                        }
-                    }
-                }
-
-                double mean = sum / valid;
-                double std = (valid > 1) ? sqrt((sum_sq - valid * mean * mean) / (valid - 1)) : 0;
-                double* sorted = copy_and_sort_double(bitrate_vals, valid);
-
-                cJSON_AddNumberToObject(output, "instant_bitrate_mean", mean);
-                cJSON_AddNumberToObject(output, "instant_bitrate_std", std);
-                cJSON_AddNumberToObject(output, "instant_bitrate_min", min_v);
-                cJSON_AddNumberToObject(output, "instant_bitrate_max", max_v);
-
-                if (sorted) {
-                    cJSON_AddNumberToObject(output, "instant_bitrate_median", calc_median_double(sorted, valid));
-                    cJSON_AddNumberToObject(output, "instant_bitrate_q1", calc_q1_double(sorted, valid));
-                    cJSON_AddNumberToObject(output, "instant_bitrate_q3", calc_q3_double(sorted, valid));
-                    cJSON_AddNumberToObject(output, "instant_bitrate_skew",
-                        calc_skewness(bitrate_vals, valid, mean, std));
-                    cJSON_AddNumberToObject(output, "instant_bitrate_kurt",
-                        calc_kurtosis(bitrate_vals, valid, mean, std));
-
-                    cJSON_AddNumberToObject(output, "bitrate_percentile_25",
-                        calc_percentile_double(sorted, valid, 25.0));
-                    cJSON_AddNumberToObject(output, "bitrate_percentile_50",
-                        calc_percentile_double(sorted, valid, 50.0));
-                    cJSON_AddNumberToObject(output, "bitrate_percentile_75",
-                        calc_percentile_double(sorted, valid, 75.0));
-                    cJSON_AddNumberToObject(output, "bitrate_percentile_90",
-                        calc_percentile_double(sorted, valid, 90.0));
-                    free(sorted);
-                }
-
-                free(bitrate_vals);
-            }
+        const double mean = feature_ratio(sum, n);
+        const double stddev = n > 1 ?
+            sqrt(std::max(0.0, (sum_sq - n * mean * mean) / (n - 1))) : 0;
+        cJSON_AddNumberToObject(output, "instant_bitrate_mean", mean);
+        cJSON_AddNumberToObject(output, "instant_bitrate_std", n ? stddev : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "instant_bitrate_min", n ? sorted[0] : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "instant_bitrate_max", n ? sorted[n - 1] : MISSING_FEATURE);
+        add_quantiles(output, "instant_bitrate", sorted, n);
+        cJSON_AddNumberToObject(output, "instant_bitrate_skew",
+            n ? calc_skewness(state->window_bitrate, n, mean, stddev) : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "instant_bitrate_kurt",
+            n ? calc_kurtosis(state->window_bitrate, n, mean, stddev) : MISSING_FEATURE);
+        for (int p : {25, 50, 75, 90}) {
+            char key[32];
+            snprintf(key, sizeof(key), "bitrate_percentile_%d", p);
+            cJSON_AddNumberToObject(output, key, n ? calc_percentile_double(sorted, n, p) : MISSING_FEATURE);
         }
 
         // 流量熵时间序列

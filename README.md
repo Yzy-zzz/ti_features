@@ -628,27 +628,30 @@ make
 
 ## 输出格式
 
+同一配置下，成功生成的 JSON 使用固定的字段集合。按仓库默认配置，9 个计算模块输出 502 个键，加上流标识、SNI、计数和采集信息共 524 个。关闭模块、子开关或 SNI 桥后，对应的可选字段不输出。
+
+- 原先因样本不足跳过的数值字段统一写 `-1`。例如 TCP 流的 `udp_length_q1`、单包流的 `psd_peak` 和没有请求响应配对时的 `response_delay_mean`。没有 TCP 窗口、UDP 长度、IP 头或全局载荷样本时，相应的统计组也写 `-1`。
+- 缺失的字符串写 `""`。例如未取得 SNI 时的 `sni` 和单包流的 `packet_iat_seq`。
+- 真实的零值继续写 `0`。例如窗口值为零的 TCP 报文、时间相同的请求和响应。原来已明确补零的计数和 Burst 统计仍补零。
+- 序列截断后，分位数根据已采集的前缀判断是否缺样本，全流统计继续更新。相关系数等有符号指标本身可能等于 `-1`，下游应结合协议、方向包数和序列长度判断。
+
+以下是单个前向 TCP ACK 包的部分输出。
+
 ```json
 {
-  "timestamp": 1711944000,
-  "flow_duration": 12.345,
-  "total_packets": 1234,
-  "fwd_packets": 567,
-  "bwd_packets": 667,
-  "total_bytes": 1234567,
-  "avg_packet_length": 1000.5,
-  "fwd_bwd_packet_ratio": 0.85,
-  "iat_mean": 10000.5,
-  "iat_std": 5000.2,
-  "burst_count": 15,
-  "tcp_syn_count": 1,
-  "tcp_ack_count": 1200,
-  "payload_entropy": 7.8,
-  "flow_pattern": "download_heavy",
-  "window_stats_unavailable": null,
-  "packet_length_seq": "123,456,789,...",
-  "packet_iat_seq": "1000,2000,1500,...",
-  ...
+  "total_packets": 1,
+  "fwd_packets": 1,
+  "bwd_packets": 0,
+  "flow_duration": 0,
+  "avg_bitrate": -1,
+  "tcp_ack_only_ratio": 1,
+  "tcp_connection_success_rate": -1,
+  "udp_length_median": -1,
+  "udp_length_q1": -1,
+  "udp_length_q3": -1,
+  "packet_iat_seq_len": 0,
+  "packet_iat_seq": "",
+  "sni": ""
 }
 ```
 

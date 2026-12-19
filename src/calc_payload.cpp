@@ -1,6 +1,6 @@
 #include "calc_payload.h"
 #include "feature_config.h"
-#include "utils/stats_utils.h"
+#include "utils/scratch_buffer.h"
 #include <math.h>
 #include <zlib.h>
 
@@ -163,68 +163,19 @@ void calc_derived_payload(flow_feature_state_t* state, cJSON* output)
 {
     ti_feature_config_t* cfg = feat_config_get();
 
-    unsigned int payload_size_count = 0;
-    unsigned int* payload_sizes = NULL;
-
-    // === enable_payload_size: 载荷大小统计 (9 维) ===
     if (cfg->enable_payload_size) {
-        payload_sizes = (unsigned int*)circular_buffer_get_array(&state->payload_size_seq, &payload_size_count);
-
-        cJSON_AddNumberToObject(output, "payload_size_mean", state->payload_size_stats.mean);
-        cJSON_AddNumberToObject(output, "payload_size_std", running_stats_std(&state->payload_size_stats));
-        cJSON_AddNumberToObject(output, "payload_size_min", state->payload_size_stats.min_val);
-        cJSON_AddNumberToObject(output, "payload_size_max", state->payload_size_stats.max_val);
-        cJSON_AddNumberToObject(output, "payload_size_skew", running_stats_skew(&state->payload_size_stats));
-        cJSON_AddNumberToObject(output, "payload_size_kurt", running_stats_kurt(&state->payload_size_stats));
-
-        if (payload_sizes && payload_size_count > 0) {
-            unsigned int* sorted = copy_and_sort_uint(payload_sizes, payload_size_count);
-            if (sorted) {
-                cJSON_AddNumberToObject(output, "payload_size_median",
-                    calc_median_uint(sorted, payload_size_count));
-                cJSON_AddNumberToObject(output, "payload_size_q1",
-                    calc_q1_uint(sorted, payload_size_count));
-                cJSON_AddNumberToObject(output, "payload_size_q3",
-                    calc_q3_uint(sorted, payload_size_count));
-                free(sorted);
-            }
-        }
-
-        if (state->payload_size_diff_stats.count > 0) {
-            cJSON_AddNumberToObject(output, "payload_size_diff_mean", state->payload_size_diff_stats.mean);
-            cJSON_AddNumberToObject(output, "payload_size_diff_std", running_stats_std(&state->payload_size_diff_stats));
-            cJSON_AddNumberToObject(output, "payload_size_diff_min", state->payload_size_diff_stats.min_val);
-            cJSON_AddNumberToObject(output, "payload_size_diff_max", state->payload_size_diff_stats.max_val);
-            cJSON_AddNumberToObject(output, "payload_size_diff_skew", running_stats_skew(&state->payload_size_diff_stats));
-            cJSON_AddNumberToObject(output, "payload_size_diff_kurt", running_stats_kurt(&state->payload_size_diff_stats));
-
-            unsigned int diff_count = 0;
-            unsigned int* diffs = (unsigned int*)circular_buffer_get_array(&state->payload_size_diff_seq, &diff_count);
-            if (diffs && diff_count > 0) {
-                unsigned int* sorted = copy_and_sort_uint(diffs, diff_count);
-                if (sorted) {
-                    cJSON_AddNumberToObject(output, "payload_size_diff_median", calc_median_uint(sorted, diff_count));
-                    cJSON_AddNumberToObject(output, "payload_size_diff_q1", calc_q1_uint(sorted, diff_count));
-                    cJSON_AddNumberToObject(output, "payload_size_diff_q3", calc_q3_uint(sorted, diff_count));
-                    free(sorted);
-                }
-                free(diffs);
-            }
-        }
+        add_uint_statistics(output, "payload_size", state->payload_size_stats, state->payload_size_seq);
+        add_uint_statistics(output, "payload_size_diff", state->payload_size_diff_stats,
+                            state->payload_size_diff_seq);
     }
 
-    // === enable_payload_content: 内容特征 (3 维) ===
     if (cfg->enable_payload_content) {
-        if (state->payload_total_bytes > 0) {
-            cJSON_AddNumberToObject(output, "payload_printable_ratio",
-                (double)state->payload_printable_count / state->payload_total_bytes);
-            cJSON_AddNumberToObject(output, "payload_alnum_ratio",
-                (double)state->payload_alnum_count / state->payload_total_bytes);
-        }
-        if (state->total_packets > 0) {
-            cJSON_AddNumberToObject(output, "payload_non_empty_ratio",
-                (double)state->payload_non_empty_count / state->total_packets);
-        }
+        cJSON_AddNumberToObject(output, "payload_printable_ratio",
+            feature_ratio(state->payload_printable_count, state->payload_total_bytes));
+        cJSON_AddNumberToObject(output, "payload_alnum_ratio",
+            feature_ratio(state->payload_alnum_count, state->payload_total_bytes));
+        cJSON_AddNumberToObject(output, "payload_non_empty_ratio",
+            feature_ratio(state->payload_non_empty_count, state->total_packets));
     }
 
     // === enable_payload_hist: 字节直方图 + 字节统计 (25 维) ===
@@ -242,12 +193,7 @@ void calc_derived_payload(flow_feature_state_t* state, cJSON* output)
         }
 
         // payload 字节值统计（0-255）
-        cJSON_AddNumberToObject(output, "payload_byte_mean", state->payload_byte_stats.mean);
-        cJSON_AddNumberToObject(output, "payload_byte_std", running_stats_std(&state->payload_byte_stats));
-        cJSON_AddNumberToObject(output, "payload_byte_min", state->payload_byte_stats.min_val);
-        cJSON_AddNumberToObject(output, "payload_byte_max", state->payload_byte_stats.max_val);
-        cJSON_AddNumberToObject(output, "payload_byte_skew", running_stats_skew(&state->payload_byte_stats));
-        cJSON_AddNumberToObject(output, "payload_byte_kurt", running_stats_kurt(&state->payload_byte_stats));
+        add_moments(output, "payload_byte", state->payload_byte_stats);
 
         unsigned int byte_total = 0;
         for (int i = 0; i < 256; i++) {
@@ -274,9 +220,7 @@ void calc_derived_payload(flow_feature_state_t* state, cJSON* output)
             cJSON_AddNumberToObject(output, "payload_byte_median", p50);
             cJSON_AddNumberToObject(output, "payload_byte_q3", p75);
         } else {
-            cJSON_AddNumberToObject(output, "payload_byte_q1", 0);
-            cJSON_AddNumberToObject(output, "payload_byte_median", 0);
-            cJSON_AddNumberToObject(output, "payload_byte_q3", 0);
+            add_quantile_values(output, "payload_byte", MISSING_FEATURE, MISSING_FEATURE, MISSING_FEATURE);
         }
     }
 
@@ -354,9 +298,5 @@ void calc_derived_payload(flow_feature_state_t* state, cJSON* output)
             cJSON_AddNumberToObject(output, "payload_first_128_entropy", 0);
             cJSON_AddNumberToObject(output, "payload_first_256_entropy", 0);
         }
-    }
-
-    if (payload_sizes) {
-        free(payload_sizes);
     }
 }

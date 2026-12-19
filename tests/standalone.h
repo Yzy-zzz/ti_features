@@ -25,8 +25,12 @@ struct cJSON {
     std::map<std::string, double> numbers;
     std::map<std::string, std::string> strings;
 };
-inline void cJSON_AddNumberToObject(cJSON* json, const char* key, double v) { json->numbers[key] = v; }
-inline void cJSON_AddStringToObject(cJSON* json, const char* key, const char* value) { json->strings[key] = value; }
+inline void cJSON_AddNumberToObject(cJSON* json, const char* key, double v) {
+    assert(!json->numbers.count(key) && !json->strings.count(key));
+    json->numbers[key] = v;
+}
+inline void cJSON_AddStringToObject(cJSON* json, const char* key, const char* value) {
+    assert(!json->numbers.count(key) && !json->strings.count(key));
+    json->strings[key] = value;
+}
 inline void cJSON_Delete(cJSON* json) { delete json; }
-inline double cJSON_CreateNumber(double v) { return v; }
-inline void cJSON_ReplaceItemInObject(cJSON* json, const char* key, double v) { json->numbers[key] = v; }

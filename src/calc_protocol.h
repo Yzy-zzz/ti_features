@@ -6,7 +6,6 @@
 #include <string.h>
 #include <netinet/ip.h>
 #include <netinet/tcp.h>
-#include <netinet/udp.h>
 #include "ti_features.h"
 #include "feat_state.h"
 

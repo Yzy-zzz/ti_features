@@ -311,6 +311,7 @@ static void add_flow_tuple_identifier(cJSON* output,
 
     char s_ip_str[64] = {0};
     char d_ip_str[64] = {0};
+    int src_port = -1, dst_port = -1;
 
     // 优先写入创建时间，保持基础标识字段在 JSON 开头
     if (a_stream_type == TCP && a_stream->ptcpdetail) {
@@ -324,23 +325,23 @@ static void add_flow_tuple_identifier(cJSON* output,
         if (paddr) {
             inet_ntop(AF_INET, &paddr->saddr, s_ip_str, sizeof(s_ip_str));
             inet_ntop(AF_INET, &paddr->daddr, d_ip_str, sizeof(d_ip_str));
-            cJSON_AddStringToObject(output, "src_ip", s_ip_str);
-            cJSON_AddStringToObject(output, "dst_ip", d_ip_str);
-            cJSON_AddNumberToObject(output, "src_port", ntohs(paddr->source));
-            cJSON_AddNumberToObject(output, "dst_port", ntohs(paddr->dest));
+            src_port = ntohs(paddr->source);
+            dst_port = ntohs(paddr->dest);
         }
     } else if (a_stream->addr.addrtype == ADDR_TYPE_IPV6) {
         struct stream_tuple4_v6 *paddr6 = (struct stream_tuple4_v6 *)a_stream->addr.paddr;
         if (paddr6) {
             inet_ntop(AF_INET6, &paddr6->saddr, s_ip_str, sizeof(s_ip_str));
             inet_ntop(AF_INET6, &paddr6->daddr, d_ip_str, sizeof(d_ip_str));
-            cJSON_AddStringToObject(output, "src_ip", s_ip_str);
-            cJSON_AddStringToObject(output, "dst_ip", d_ip_str);
-            cJSON_AddNumberToObject(output, "src_port", ntohs(paddr6->source));
-            cJSON_AddNumberToObject(output, "dst_port", ntohs(paddr6->dest));
+            src_port = ntohs(paddr6->source);
+            dst_port = ntohs(paddr6->dest);
         }
     }
 
+    cJSON_AddStringToObject(output, "src_ip", s_ip_str);
+    cJSON_AddStringToObject(output, "dst_ip", d_ip_str);
+    cJSON_AddNumberToObject(output, "src_port", src_port);
+    cJSON_AddNumberToObject(output, "dst_port", dst_port);
     cJSON_AddNumberToObject(output, "trans_proto", a_stream_type);
     cJSON_AddNumberToObject(output, "stream_dir", a_stream->curdir);
 }
@@ -353,9 +354,7 @@ static void populate_features(flow_feature_state_t* state, cJSON* output,
     // 从 bridge 获取 SNI（如果配置了 sni_bridge_flag）
     if (sni_bridge_enabled()) {
         char* sni = (char*)stream_bridge_async_data_get(a_stream, g_feat_config.sni_bridge_id);
-        if (sni != NULL) {
-            cJSON_AddStringToObject(output, "sni", sni);
-        }
+        cJSON_AddStringToObject(output, "sni", sni ? sni : "");
     }
 
     // 基础特征

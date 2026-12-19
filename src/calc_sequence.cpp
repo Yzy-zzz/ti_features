@@ -107,7 +107,10 @@ void calc_run_length(flow_feature_state_t* state,
                      cJSON* output)
 {
     const unsigned int count = state->pkt_len_seq.count;
-    if (!count) return;
+    if (!count) {
+        add_sorted_statistics(output, "length_run", nullptr, 0);
+        return;
+    }
     const unsigned int* seq = static_cast<const unsigned int*>(state->pkt_len_seq.data);
     std::vector<double> runs;
     unsigned int cur = 1;
@@ -366,65 +369,41 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "length_direction_correlation",
             calc_length_direction_correlation(state));
 
-        // 包长唯一值比例
+        // 包长分布、唯一值比例共用排序副本，保留原始序列供 LZ78 使用。
         {
-            unsigned int count = 0;
-            unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &count);
-            if (lens && count > 0) {
-                unsigned int* sorted = (unsigned int*)malloc(count * sizeof(unsigned int));
-                if (sorted) {
-                    memcpy(sorted, lens, count * sizeof(unsigned int));
-                    qsort(sorted, count, sizeof(unsigned int), compare_uint);
-                    unsigned int unique_cnt = 1;
-                    for (unsigned int i = 1; i < count; i++) {
-                        if (sorted[i] != sorted[i - 1]) unique_cnt++;
-                    }
-                    cJSON_AddNumberToObject(output, "length_sequence_unique_ratio",
-                        (double)unique_cnt / count);
-                    free(sorted);
-                }
-                free(lens);
+            const unsigned int count = state->pkt_len_seq.count;
+            unsigned int* lens = static_cast<unsigned int*>(state->pkt_len_seq.data);
+            unsigned int* sorted = copy_and_sort_uint(lens, count);
+            unsigned int unique = 0;
+            if (sorted) {
+                unique = 1;
+                for (unsigned int i = 1; i < count; ++i)
+                    if (sorted[i] != sorted[i - 1]) ++unique;
             }
-        }
-
-        // 包长分布特征
-        {
-            unsigned int count = 0;
-            unsigned int* lens = (unsigned int*)circular_buffer_get_array(&state->pkt_len_seq, &count);
-            if (lens && count > 0) {
-                unsigned int max_v = lens[0];
-                for (unsigned int i = 1; i < count; i++) {
-                    if (lens[i] > max_v) max_v = lens[i];
-                }
-                unsigned int bins = (max_v > 0 && max_v < 4096) ? (max_v + 1) : 4096;
-                unsigned int* hist = (unsigned int*)calloc(bins, sizeof(unsigned int));
-                if (hist) {
-                    for (unsigned int i = 0; i < count; i++) {
-                        unsigned int v = (lens[i] < bins) ? lens[i] : (bins - 1);
-                        hist[v]++;
-                    }
-                    cJSON_AddNumberToObject(output, "packet_length_entropy", calc_shannon_entropy(hist, bins));
-                    free(hist);
-                }
-
-                unsigned int* sorted = copy_and_sort_uint(lens, count);
-                if (sorted) {
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_1", calc_percentile_uint(sorted, count, 1.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_5", calc_percentile_uint(sorted, count, 5.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_10", calc_percentile_uint(sorted, count, 10.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_90", calc_percentile_uint(sorted, count, 90.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_95", calc_percentile_uint(sorted, count, 95.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_99", calc_percentile_uint(sorted, count, 99.0));
-                    cJSON_AddNumberToObject(output, "packet_length_percentile_100", calc_percentile_uint(sorted, count, 100.0));
-                    free(sorted);
-                }
-
-                double lz = calc_lz78_complexity(lens, (int)count);
-                cJSON_AddNumberToObject(output, "lz78_complexity_index", lz);
-                cJSON_AddNumberToObject(output, "length_sequence_complexity", (count > 0) ? lz / count : 0);
-
-                free(lens);
+            cJSON_AddNumberToObject(output, "length_sequence_unique_ratio",
+                sorted ? (double)unique / count : MISSING_FEATURE);
+            for (int p : {1, 5, 10, 90, 95, 99, 100}) {
+                char key[40];
+                snprintf(key, sizeof(key), "packet_length_percentile_%d", p);
+                cJSON_AddNumberToObject(output, key,
+                    sorted ? calc_percentile_uint(sorted, count, p) : MISSING_FEATURE);
             }
+            free(sorted);
+
+            double entropy = MISSING_FEATURE;
+            if (count) {
+                const unsigned int max_len = *std::max_element(lens, lens + count);
+                const unsigned int bins = max_len < 4096 ? max_len + 1 : 4096;
+                std::vector<unsigned int> hist(bins);
+                for (unsigned int i = 0; i < count; ++i)
+                    ++hist[std::min(lens[i], bins - 1)];
+                entropy = calc_shannon_entropy(hist.data(), bins);
+            }
+            cJSON_AddNumberToObject(output, "packet_length_entropy", entropy);
+
+            const double lz = count ? calc_lz78_complexity(lens, count) : MISSING_FEATURE;
+            cJSON_AddNumberToObject(output, "lz78_complexity_index", lz);
+            cJSON_AddNumberToObject(output, "length_sequence_complexity", feature_ratio(lz, count));
         }
 
         // Hurst 指数
@@ -469,8 +448,8 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "ar_prediction_mae", 0);
 
         // Bigram 频率
-        bigram_stats_t* b = &state->bigram_stats;
-        if (b->total > 0) {
+        {
+            const bigram_stats_t* b = &state->bigram_stats;
             const char* names[9] = {"ss","sm","sl","ms","mm","ml","ls","lm","ll"};
             struct rank_item { int type; unsigned int count; } ranks[9];
             for (int i = 0; i < 9; i++) {
@@ -488,16 +467,14 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
             }
 
             for (int k = 1; k <= 5; k++) {
+                const rank_item& winner = ranks[k - 1];
+                const double frequency = b->total ? (double)winner.count / b->total : 0;
                 for (int t = 0; t < 9; t++) {
                     char key[64];
                     snprintf(key, sizeof(key), "top_%d_bigram_%s_freq", k, names[t]);
-                    cJSON_AddNumberToObject(output, key, 0);
+                    const double value = t == winner.type ? frequency : 0;
+                    cJSON_AddNumberToObject(output, key, b->total ? value : MISSING_FEATURE);
                 }
-                int type = ranks[k - 1].type;
-                char win_key[64];
-                snprintf(win_key, sizeof(win_key), "top_%d_bigram_%s_freq", k, names[type]);
-                cJSON_ReplaceItemInObject(output, win_key,
-                    cJSON_CreateNumber((double)ranks[k - 1].count / b->total));
             }
         }
     }
@@ -518,18 +495,9 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
         const unsigned int* l3_lens = static_cast<const unsigned int*>(state->l3_len_seq.data);
         const unsigned int* l4_lens = static_cast<const unsigned int*>(state->l4_len_seq.data);
         const unsigned int* payload_lens = static_cast<const unsigned int*>(state->payload_len_seq.data);
-        if (lens) {
-            std::string seq = serialize_uint_array(lens, len_count);
-            cJSON_AddStringToObject(output, "packet_length_seq", seq.c_str());
-        }
-        if (iats && iat_count) {
-            std::string seq = serialize_ull_array(iats, iat_count);
-            cJSON_AddStringToObject(output, "packet_iat_seq", seq.c_str());
-        }
-        if (dirs) {
-            std::string seq = serialize_dir_array(dirs, dir_count);
-            cJSON_AddStringToObject(output, "packet_direction_seq", seq.c_str());
-        }
+        cJSON_AddStringToObject(output, "packet_length_seq", serialize_uint_array(lens, len_count).c_str());
+        cJSON_AddStringToObject(output, "packet_iat_seq", serialize_ull_array(iats, iat_count).c_str());
+        cJSON_AddStringToObject(output, "packet_direction_seq", serialize_dir_array(dirs, dir_count).c_str());
 
         // L2/L3/L4/Payload/IAT 组合序列
         if (l3_lens && l4_lens && payload_lens) {
@@ -549,8 +517,9 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
                 l2l3l4pl_iat << l2_v << "/" << l3_lens[i] << "/" << l4_lens[i] << "/" << payload_lens[i] << "/" << iat_v;
             }
             cJSON_AddStringToObject(output, "l2l3l4pl_iat", l2l3l4pl_iat.str().c_str());
+        } else {
+            cJSON_AddStringToObject(output, "l2l3l4pl_iat", "");
         }
-
     }
 
     // === enable_chunk_sequences: chunk 序列 (2 字段) ===
@@ -582,6 +551,8 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
             }
             cJSON_AddStringToObject(output, "dl_chunk_seq", chunk_oss.str().c_str());
             state->last_dl_chunk_count = chunk_count;
+        } else {
+            cJSON_AddStringToObject(output, "dl_chunk_seq", "");
         }
 
         cJSON_AddNumberToObject(output, "dl_chunk_seq_len", state->last_dl_chunk_count);
@@ -613,6 +584,9 @@ void calc_derived_sequence(flow_feature_state_t* state, cJSON* output)
             cJSON_AddStringToObject(output, "downlink_rate_seq", serialize_double_array(down.data(), win_n).c_str());
             state->last_uplink_rate_seq_len = win_n;
             state->last_downlink_rate_seq_len = win_n;
+        } else {
+            cJSON_AddStringToObject(output, "uplink_rate_seq", "");
+            cJSON_AddStringToObject(output, "downlink_rate_seq", "");
         }
 
         cJSON_AddNumberToObject(output, "uplink_rate_seq_len", state->last_uplink_rate_seq_len);

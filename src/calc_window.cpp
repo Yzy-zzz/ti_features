@@ -34,7 +34,7 @@ void calc_derived_window(flow_feature_state_t* state, cJSON* output)
 {
     const ti_feature_config_t* cfg = feat_config_get();
     const unsigned int count = state->num_windows;
-    if (!count || (!cfg->enable_window_pkt && !cfg->enable_window_byte)) return;
+    if (!cfg->enable_window_pkt && !cfg->enable_window_byte) return;
     FeatureScratch scratch(count);
     if (cfg->enable_window_pkt)
         add_sorted_statistics(output, "window_packet_count",

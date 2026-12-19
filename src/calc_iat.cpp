@@ -239,6 +239,7 @@ void calc_derived_iat(flow_feature_state_t* state, cJSON* output)
 
     // === enable_iat_fwd_bwd: 前向/后向 IAT 统计 (20 维) ===
     if (cfg->enable_iat_fwd_bwd) {
+        FeatureScratch scratch(MAX(state->fwd_iat_count, state->bwd_iat_count));
         // === 前向 IAT 详细统计 - 使用临时 buffer ===
         cJSON_AddNumberToObject(output, "fwd_iat_mean", state->fwd_iat.fwd.mean);
         cJSON_AddNumberToObject(output, "fwd_iat_std", running_stats_std(&state->fwd_iat.fwd));
@@ -248,11 +249,8 @@ void calc_derived_iat(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "fwd_iat_skew", running_stats_skew(&state->fwd_iat.fwd));
         cJSON_AddNumberToObject(output, "fwd_iat_kurt", running_stats_kurt(&state->fwd_iat.fwd));
 
-        if (state->fwd_iat_count) {
-            FeatureScratch scratch(state->fwd_iat_count);
-            add_quantiles(output, "fwd_iat", scratch.sorted(state->fwd_iats, state->fwd_iat_count),
-                          state->fwd_iat_count);
-        }
+        add_quantiles(output, "fwd_iat", scratch.sorted(state->fwd_iats, state->fwd_iat_count),
+                      state->fwd_iat_count);
         // === 后向 IAT 详细统计 - 使用临时 buffer ===
         cJSON_AddNumberToObject(output, "bwd_iat_mean", state->bwd_iat.bwd.mean);
         cJSON_AddNumberToObject(output, "bwd_iat_std", running_stats_std(&state->bwd_iat.bwd));
@@ -262,11 +260,8 @@ void calc_derived_iat(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "bwd_iat_skew", running_stats_skew(&state->bwd_iat.bwd));
         cJSON_AddNumberToObject(output, "bwd_iat_kurt", running_stats_kurt(&state->bwd_iat.bwd));
 
-        if (state->bwd_iat_count) {
-            FeatureScratch scratch(state->bwd_iat_count);
-            add_quantiles(output, "bwd_iat", scratch.sorted(state->bwd_iats, state->bwd_iat_count),
-                          state->bwd_iat_count);
-        }
+        add_quantiles(output, "bwd_iat", scratch.sorted(state->bwd_iats, state->bwd_iat_count),
+                      state->bwd_iat_count);
     }
 
     // === enable_iat_active: 活跃/空闲时间 (3 维) ===
@@ -274,13 +269,11 @@ void calc_derived_iat(flow_feature_state_t* state, cJSON* output)
         unsigned long long total_time = state->active_time_us + state->idle_time_us;
         cJSON_AddNumberToObject(output, "active_time", (double)state->active_time_us / 1000000.0);
         cJSON_AddNumberToObject(output, "idle_time", (double)state->idle_time_us / 1000000.0);
-        if (total_time > 0) {
-            cJSON_AddNumberToObject(output, "active_time_ratio",
-                (double)state->active_time_us / total_time);
-        }
+        cJSON_AddNumberToObject(output, "active_time_ratio",
+            feature_ratio(state->active_time_us, total_time));
     }
 
-    if (cfg->enable_iat_response && state->resp_delay_count) {
+    if (cfg->enable_iat_response) {
         FeatureScratch scratch(state->resp_delay_count);
         double* sorted = scratch.sorted(state->resp_delays, state->resp_delay_count);
         running_stats_t stats;
@@ -289,6 +282,7 @@ void calc_derived_iat(flow_feature_state_t* state, cJSON* output)
             running_stats_update(&stats, sorted[i]);
         add_moments(output, "response_delay", stats);
         add_quantiles(output, "response_delay", sorted, state->resp_delay_count);
-        cJSON_AddNumberToObject(output, "is_interactive_session", is_interactive_session(stats.mean) ? 1 : 0);
+        cJSON_AddNumberToObject(output, "is_interactive_session",
+            stats.count ? is_interactive_session(stats.mean) : MISSING_FEATURE);
     }
 }

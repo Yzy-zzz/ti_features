@@ -1,6 +1,6 @@
 #include "calc_protocol.h"
 #include "feature_config.h"
-#include "utils/stats_utils.h"
+#include "utils/scratch_buffer.h"
 
 // 判断是否为私有 IP
 int is_private_ip(unsigned int ip)
@@ -207,25 +207,18 @@ void calc_derived_protocol(flow_feature_state_t* state, cJSON* output)
         cJSON_AddNumberToObject(output, "tcp_header_anomaly_count", 0);
         cJSON_AddNumberToObject(output, "header_anomaly_ratio", 0);
 
-        // TCP 连接成功率
-        if (state->tcp_syn_count > 0) {
-            cJSON_AddNumberToObject(output, "tcp_connection_success_rate",
-                (double)state->tcp_syn_ack_count / state->tcp_syn_count);
-        }
-
-        // TCP 标志比例
-        if (state->tcp_packets > 0) {
-            cJSON_AddNumberToObject(output, "tcp_syn_ratio",
-                (double)state->tcp_syn_count / state->tcp_packets);
-            cJSON_AddNumberToObject(output, "tcp_rst_ratio",
-                (double)state->tcp_rst_count / state->tcp_packets);
-            cJSON_AddNumberToObject(output, "tcp_ack_only_ratio",
-                (double)state->tcp_ack_only_count / state->tcp_packets);
-            cJSON_AddNumberToObject(output, "tcp_payload_packet_ratio",
-                (double)state->tcp_payload_packets / state->tcp_packets);
-            cJSON_AddNumberToObject(output, "tcp_syn_only_ratio",
-                (double)state->tcp_syn_only_count / state->tcp_packets);
-        }
+        cJSON_AddNumberToObject(output, "tcp_connection_success_rate",
+            feature_ratio(state->tcp_syn_ack_count, state->tcp_syn_count));
+        cJSON_AddNumberToObject(output, "tcp_syn_ratio",
+            feature_ratio(state->tcp_syn_count, state->tcp_packets));
+        cJSON_AddNumberToObject(output, "tcp_rst_ratio",
+            feature_ratio(state->tcp_rst_count, state->tcp_packets));
+        cJSON_AddNumberToObject(output, "tcp_ack_only_ratio",
+            feature_ratio(state->tcp_ack_only_count, state->tcp_packets));
+        cJSON_AddNumberToObject(output, "tcp_payload_packet_ratio",
+            feature_ratio(state->tcp_payload_packets, state->tcp_packets));
+        cJSON_AddNumberToObject(output, "tcp_syn_only_ratio",
+            feature_ratio(state->tcp_syn_only_count, state->tcp_packets));
 
         cJSON_AddNumberToObject(output, "tcp_half_open_ratio",
             (state->tcp_syn_count > 0) ?
@@ -234,102 +227,30 @@ void calc_derived_protocol(flow_feature_state_t* state, cJSON* output)
 
     // === enable_protocol_tcp_window: TCP 窗口统计 (9 维) ===
     if (cfg->enable_protocol_tcp_window) {
-        cJSON_AddNumberToObject(output, "tcp_window_mean", state->tcp_window_stats.mean);
-        cJSON_AddNumberToObject(output, "tcp_window_std", running_stats_std(&state->tcp_window_stats));
-        cJSON_AddNumberToObject(output, "tcp_window_min", state->tcp_window_stats.min_val);
-        cJSON_AddNumberToObject(output, "tcp_window_max", state->tcp_window_stats.max_val);
-        cJSON_AddNumberToObject(output, "tcp_window_skew", running_stats_skew(&state->tcp_window_stats));
-        cJSON_AddNumberToObject(output, "tcp_window_kurt", running_stats_kurt(&state->tcp_window_stats));
-
-        unsigned int tcp_window_count = 0;
-        unsigned int* tcp_windows = (unsigned int*)circular_buffer_get_array(&state->tcp_window_seq, &tcp_window_count);
-        if (tcp_windows && tcp_window_count > 0) {
-            unsigned int* sorted = copy_and_sort_uint(tcp_windows, tcp_window_count);
-            if (sorted) {
-                cJSON_AddNumberToObject(output, "tcp_window_median", calc_median_uint(sorted, tcp_window_count));
-                cJSON_AddNumberToObject(output, "tcp_window_q1", calc_q1_uint(sorted, tcp_window_count));
-                cJSON_AddNumberToObject(output, "tcp_window_q3", calc_q3_uint(sorted, tcp_window_count));
-                free(sorted);
-            }
-            free(tcp_windows);
-        }
+        add_uint_statistics(output, "tcp_window", state->tcp_window_stats, state->tcp_window_seq);
     }
 
-    // === enable_protocol_ip: IP TTL/ToS 统计 (22 维) ===
     if (cfg->enable_protocol_ip) {
-        cJSON_AddNumberToObject(output, "ip_ttl_mean", state->ip_ttl_stats.mean);
-        cJSON_AddNumberToObject(output, "ip_ttl_std", running_stats_std(&state->ip_ttl_stats));
-        cJSON_AddNumberToObject(output, "ip_ttl_min", state->ip_ttl_stats.min_val);
-        cJSON_AddNumberToObject(output, "ip_ttl_max", state->ip_ttl_stats.max_val);
-        cJSON_AddNumberToObject(output, "ip_ttl_skew", running_stats_skew(&state->ip_ttl_stats));
-        cJSON_AddNumberToObject(output, "ip_ttl_kurt", running_stats_kurt(&state->ip_ttl_stats));
+        add_uint_statistics(output, "ip_ttl", state->ip_ttl_stats, state->ip_ttl_seq);
+        add_uint_statistics(output, "ip_tos", state->ip_tos_stats, state->ip_tos_seq);
 
-        cJSON_AddNumberToObject(output, "ip_tos_mean", state->ip_tos_stats.mean);
-        cJSON_AddNumberToObject(output, "ip_tos_std", running_stats_std(&state->ip_tos_stats));
-        cJSON_AddNumberToObject(output, "ip_tos_min", state->ip_tos_stats.min_val);
-        cJSON_AddNumberToObject(output, "ip_tos_max", state->ip_tos_stats.max_val);
-        cJSON_AddNumberToObject(output, "ip_tos_skew", running_stats_skew(&state->ip_tos_stats));
-        cJSON_AddNumberToObject(output, "ip_tos_kurt", running_stats_kurt(&state->ip_tos_stats));
-
-        unsigned int ttl_count = 0;
-        unsigned int* ttl_values = (unsigned int*)circular_buffer_get_array(&state->ip_ttl_seq, &ttl_count);
-        if (ttl_values && ttl_count > 0) {
-            unsigned int* sorted = copy_and_sort_uint(ttl_values, ttl_count);
-            if (sorted) {
-                cJSON_AddNumberToObject(output, "ip_ttl_median", calc_median_uint(sorted, ttl_count));
-                cJSON_AddNumberToObject(output, "ip_ttl_q1", calc_q1_uint(sorted, ttl_count));
-                cJSON_AddNumberToObject(output, "ip_ttl_q3", calc_q3_uint(sorted, ttl_count));
-                free(sorted);
-            }
-            unsigned int ttl_eq_32 = 0, ttl_eq_64 = 0, ttl_eq_128 = 0, ttl_eq_255 = 0;
-            for (unsigned int i = 0; i < ttl_count; i++) {
-                if (ttl_values[i] == 32) ttl_eq_32++;
-                else if (ttl_values[i] == 64) ttl_eq_64++;
-                else if (ttl_values[i] == 128) ttl_eq_128++;
-                else if (ttl_values[i] == 255) ttl_eq_255++;
-            }
-            cJSON_AddNumberToObject(output, "ip_ttl_eq_32_count", ttl_eq_32);
-            cJSON_AddNumberToObject(output, "ip_ttl_eq_64_count", ttl_eq_64);
-            cJSON_AddNumberToObject(output, "ip_ttl_eq_128_count", ttl_eq_128);
-            cJSON_AddNumberToObject(output, "ip_ttl_eq_255_count", ttl_eq_255);
-            free(ttl_values);
+        const unsigned int n = state->ip_ttl_seq.count;
+        const unsigned int* ttl = static_cast<const unsigned int*>(state->ip_ttl_seq.data);
+        unsigned int eq32 = 0, eq64 = 0, eq128 = 0, eq255 = 0;
+        for (unsigned int i = 0; i < n; ++i) {
+            if (ttl[i] == 32) ++eq32;
+            else if (ttl[i] == 64) ++eq64;
+            else if (ttl[i] == 128) ++eq128;
+            else if (ttl[i] == 255) ++eq255;
         }
-
-        unsigned int tos_count = 0;
-        unsigned int* tos_values = (unsigned int*)circular_buffer_get_array(&state->ip_tos_seq, &tos_count);
-        if (tos_values && tos_count > 0) {
-            unsigned int* sorted = copy_and_sort_uint(tos_values, tos_count);
-            if (sorted) {
-                cJSON_AddNumberToObject(output, "ip_tos_median", calc_median_uint(sorted, tos_count));
-                cJSON_AddNumberToObject(output, "ip_tos_q1", calc_q1_uint(sorted, tos_count));
-                cJSON_AddNumberToObject(output, "ip_tos_q3", calc_q3_uint(sorted, tos_count));
-                free(sorted);
-            }
-            free(tos_values);
-        }
+        cJSON_AddNumberToObject(output, "ip_ttl_eq_32_count", n ? eq32 : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "ip_ttl_eq_64_count", n ? eq64 : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "ip_ttl_eq_128_count", n ? eq128 : MISSING_FEATURE);
+        cJSON_AddNumberToObject(output, "ip_ttl_eq_255_count", n ? eq255 : MISSING_FEATURE);
     }
 
-    // === enable_protocol_udp: UDP 长度统计 (9 维) ===
     if (cfg->enable_protocol_udp) {
-        cJSON_AddNumberToObject(output, "udp_length_mean", state->udp_len_stats.mean);
-        cJSON_AddNumberToObject(output, "udp_length_std", running_stats_std(&state->udp_len_stats));
-        cJSON_AddNumberToObject(output, "udp_length_min", state->udp_len_stats.min_val);
-        cJSON_AddNumberToObject(output, "udp_length_max", state->udp_len_stats.max_val);
-        cJSON_AddNumberToObject(output, "udp_length_skew", running_stats_skew(&state->udp_len_stats));
-        cJSON_AddNumberToObject(output, "udp_length_kurt", running_stats_kurt(&state->udp_len_stats));
-
-        unsigned int udp_len_count = 0;
-        unsigned int* udp_lens = (unsigned int*)circular_buffer_get_array(&state->udp_len_seq, &udp_len_count);
-        if (udp_lens && udp_len_count > 0) {
-            unsigned int* sorted = copy_and_sort_uint(udp_lens, udp_len_count);
-            if (sorted) {
-                cJSON_AddNumberToObject(output, "udp_length_median", calc_median_uint(sorted, udp_len_count));
-                cJSON_AddNumberToObject(output, "udp_length_q1", calc_q1_uint(sorted, udp_len_count));
-                cJSON_AddNumberToObject(output, "udp_length_q3", calc_q3_uint(sorted, udp_len_count));
-                free(sorted);
-            }
-            free(udp_lens);
-        }
+        add_uint_statistics(output, "udp_length", state->udp_len_stats, state->udp_len_seq);
     }
 
     // === enable_protocol_port: 端口/IP 特征 + 历史兼容 (25 维) ===
